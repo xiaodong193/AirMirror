@@ -78,6 +78,10 @@ static NSScreen *am_target_screen(NSWindow *win) {
 /* 必须在 Cocoa 主线程调用 */
 static int fill_screen_on_main_thread(void) {
     @autoreleasepool {
+        /* 对照开关: 设了 AM_NO_WINDOW_ADJUST=1 就完全不碰窗口。
+           用来验证"停止投屏时闪退"到底是不是我们调整窗口引起的。 */
+        const char *noadj = getenv("AM_NO_WINDOW_ADJUST");
+        if (noadj && *noadj == '1') return 2;   /* 2 = 什么都不做 */
         NSWindow *win = nil;
         NSScreen *scr = nil;
         int r = find_video_window(&win, &scr);

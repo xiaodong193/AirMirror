@@ -176,6 +176,9 @@ static NSString *NetworkSummary(void) {
     env[@"AM_SCREEN_MODE"] = opt.screenMode.length ? opt.screenMode : @"fill";
     env[@"AM_STATE_FILE"] = @"/tmp/airmirror-screen-state.txt";
     env[@"AM_TARGET_SCREEN"] = [NSString stringWithFormat:@"%ld", (long)opt.targetScreen];
+    /* 对照实验: 默认不调整投屏窗口尺寸(反复 setFrame 会让 AppKit 的显示周期
+       引用窗口, 视频流断开窗口被释放后就会 EXC_BAD_ACCESS)。确认为安全后再放开。 */
+    env[@"AM_NO_WINDOW_ADJUST"] = @"1";
     env[@"GST_PLUGIN_SCANNER"] = fwScanner;
     env[@"GST_PLUGIN_SYSTEM_PATH"] = [[fwLib stringByAppendingPathComponent:@"gstreamer-1.0"] stringByAppendingString:@""];
     // 包内只读 registry 副本拷到临时目录(GStreamer 会重建校验),禁 fork 避免冷启动卡死
