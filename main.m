@@ -178,7 +178,9 @@ static NSString *NetworkSummary(void) {
     env[@"AM_TARGET_SCREEN"] = [NSString stringWithFormat:@"%ld", (long)opt.targetScreen];
     /* 对照实验: 默认不调整投屏窗口尺寸(反复 setFrame 会让 AppKit 的显示周期
        引用窗口, 视频流断开窗口被释放后就会 EXC_BAD_ACCESS)。确认为安全后再放开。 */
-    env[@"AM_NO_WINDOW_ADJUST"] = @"1";
+    /* 对照实验结论: 停止投屏时闪退与是否调整窗口无关(不碰窗口也崩),
+       所以窗口调整可以正常开, 全屏功能不受影响。 */
+    env[@"AM_NO_WINDOW_ADJUST"] = @"0";
     env[@"GST_PLUGIN_SCANNER"] = fwScanner;
     env[@"GST_PLUGIN_SYSTEM_PATH"] = [[fwLib stringByAppendingPathComponent:@"gstreamer-1.0"] stringByAppendingString:@""];
     // 包内只读 registry 副本拷到临时目录(GStreamer 会重建校验),禁 fork 避免冷启动卡死
