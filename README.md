@@ -10,14 +10,13 @@
 
 ---
 
-## 下载
+## 获取与使用
 
-前往 **[Releases](https://github.com/xiaodong193/AirMirror/releases)** 下载：
+**本仓库只发布源码，不附带预编译二进制**——自包含的 App 包约 190MB，超过 GitHub 单文件
+100MB 上限，也不适合在仓库里长期维护二进制版本。
 
-| 资产 | 适用 | 说明 |
-| --- | --- | --- |
-| `AirMirror-Monterey.zip` | Intel Mac / macOS 12 Monterey 及以上 | **自包含**，GStreamer 框架已打包在 App 内 |
-| `AirMirror-macOS-arm64.zip` | Apple Silicon (macOS 12+) | 早期 arm64 版，**需要自备 Homebrew 的 GStreamer**，建议优先用上面那个 |
+- 想直接拿现成的包：自行构建（下文「自己构建」），或向作者索取已构建好的 `AirMirror-Monterey.zip`。
+- 构建出来的包是**自包含**的：GStreamer 框架和 235 个插件都打在 App 包内，目标机不需要装任何东西。
 
 安装：解压 → 把 `AirMirror.app` 拖进「应用程序」→ **右键 → 打开**（未做 Apple 公证，
 Gatekeeper 会拦截直接双击；右键开过一次后就能正常双击）。
