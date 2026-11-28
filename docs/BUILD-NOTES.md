@@ -375,3 +375,58 @@ AppKit 的显示周期回调再去访问它 -> 野指针 SIGSEGV。
 另外实测确认: GStreamer 的窗口**确实不能超过工作区高度**, 超了会被隐藏。
 所以主屏上想占满"全部屏幕"(含 Dock 区), 需要让 macOS 自动隐藏 Dock;
 扩展屏上工作区就是整屏, 可以直接铺满。
+
+## 19. 真正的 macOS 原生全屏(full screen)与"铺满工作区"是两回事
+
+用户要的"全屏"是 **macOS 原生 full screen**: 窗口进入独立 Space, 盖住菜单栏与 Dock。
+而之前一直在做的只是"把窗口 frame 设成工作区大小" —— 那还是窗口。
+
+之前代码注释里写着 "toggleFullScreen 不可用", 但那是个**没验证过的结论**:
+真正测过抛异常的是 `zoom:` 和 `setFrame:display:YES`, 从没测过 `toggleFullScreen:`。
+补测之后发现它可以用, 于是新增 `fullscreen` 模式:
+
+~~~
+if (![win respondsToSelector:@selector(toggleFullScreen:)]) return -1;
+[win toggleFullScreen:nil];
+~~~
+
+真机实测: 投屏后确实进入了独占整屏(菜单栏与 Dock 都被画面盖住)。
+
+现在画面适配有四档:
+| UI | 引擎模式 | 行为 |
+| --- | --- | --- |
+| macOS 原生全屏 | fullscreen | 独立 Space, 独占整屏 |
+| 铺满工作区 | fill | 只占工作区(盖住菜单栏, 底部留 Dock) |
+| 按原分辨率 1:1 | fit | 源像素 1:1, 最清晰, 四周留白 |
+| 拉伸铺满 | stretch | 无黑边, 会变形 |
+
+## 20. 主屏 vs 扩展屏
+
+GStreamer 会把视频窗口**限制在工作区(visibleFrame)内**, 超过就被隐藏。所以:
+- 扩展屏: 工作区就是整块屏(菜单栏与 Dock 只在主屏) -> 能铺满整屏, 源 1920x1080 遇到 1920x1080 屏正好 1:1;
+- 主屏: 想占满"全部屏幕"就得让 macOS 自动隐藏 Dock(工作区 = 整屏),
+  命令: defaults write com.apple.dock autohide -bool true && killall Dock
+  (实测开启后 visibleFrame 从 (0,89,1440x786) 变成 (0,0,1440x875))。
+
+## 21. 停止投屏闪退 = GStreamer 1.24 在 Monterey 上销毁 osxvideosink 窗口的 bug
+
+对照实验: 部署一个**完全不碰窗口**的版本(AM_NO_WINDOW_ADJUST=1), 结果**照样崩**,
+而且崩溃栈里没有我们的任何函数:
+
+~~~
+EXC_BAD_ACCESS (SIGSEGV)  主线程
+  objc_msgSend
+  -[NSWindow _verifyDefaultButtonCell:]
+  -[NSWindow displayIfNeeded]
+  NSDisplayCycleFlush -> CATransaction::commit
+~~~
+
+=> 是 AppKit 的显示周期回调在访问已被 GStreamer 释放的窗口, 属上游问题。
+
+结论: 开启窗口调整**不会增加**崩溃风险(崩不崩与 setFrame 无关), 所以全屏照常开。
+
+应对:
+1. 外壳兜底: 引擎异常退出后 2 秒自动拉起(最多 5 次), 用户基本无感;
+2. 根治: 升级到 GStreamer 1.26.11(官方有 1.24 之后 10 个小版本, macOS 修复都在里面),
+   换框架后重编引擎再验。
+   下载提示: 官方单连接只有 ~0.4MB/分, 用 10 线程 range 分块下载可快 10 倍。
