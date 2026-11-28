@@ -81,6 +81,7 @@ build.sh                    arm64 版构建脚本
 build-monterey.sh           Intel / Monterey 自包含版构建脚本
 Info.plist                  App 配置
 docs/BUILD-NOTES.md         构建踩坑与实测记录
+tools/relink-engine.sh       引擎重链改写脚本(带失败即中止的校验闸门)
 engine/FDH2-UxPlay-566f346/ UxPlay 引擎源码快照（GPLv3）
 ~~~
 

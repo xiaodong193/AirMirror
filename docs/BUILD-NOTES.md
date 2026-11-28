@@ -60,6 +60,20 @@ install_name_tool -add_rpath "@executable_path/../Frameworks/GStreamer.framework
 
 框架内所有 dylib 的 install_name 本来就是 `@rpath/...`，所以只需要加一条 rpath 即可解析。
 
+**实测坑（BSD sed）**：macOS 自带的 BSD sed **不支持** BRE 里的 `\|` 分支。
+用 `sed 's#...lib\(gst[a-z]*\|glib-2.0\)...#'` 改写会**静默不替换**——
+实测只命中了 libplist 和 libcrypto，GStreamer/glib 的 dylib 绝对路径原样留在链接命令里，
+产物就悄悄变成「非自包含」。另外 `gst[a-z]*` 也匹配不到 `libgstreamer-1.0.dylib`
+这种带 `-1.0` 的文件名。正确写法是 `sed -E` 的扩展正则 + `gst[a-z]*(-[0-9.]+)?`。
+
+这条改写逻辑单独放在 `tools/relink-engine.sh`，并带两道闸门：
+
+1. 链接命令里若残留框架目录以外的绝对 dylib 路径 → 打印原因并 `exit 1`；
+2. 链接完成后检查 `otool -L`，若出现非 `@rpath` 依赖 → `exit 1`。
+
+改写脚本本身用真实生成的 `link.txt` 做过端到端验证：按脚本逻辑重链出的二进制，
+其依赖列表与已发布二进制**逐行一致**。
+
 ## 5. GStreamer 冷注册表 + 默认 fork 会把进程卡死
 
 全新机器上 GStreamer 要重建插件注册表。实测中「冷注册表 + 默认 fork」会让引擎和

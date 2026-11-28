@@ -120,15 +120,19 @@ PKG_CONFIG_PATH="$PCDIR" cmake -S "$ROOT/engine/FDH2-UxPlay-566f346" -B "$BUILD"
   -DPKG_CONFIG_PATH="$PCDIR"
 make -C "$BUILD" -j"$(sysctl -n hw.ncpu)"
 
-# 引擎默认链接指向 Homebrew 的 arm64 库, 改成框架内 dylib + 自编静态 libplist
+# 引擎默认链接指向 Homebrew 的库(arm64 的, 也不在包内), 换成包内框架的 dylib
+# 改写逻辑见 tools/relink-engine.sh, 里面有 BSD sed 的坑和两道闸门
 LINK="$BUILD/CMakeFiles/uxplay.dir/link.txt"
-sed -i.bak \
-  -e "s#/opt/homebrew/lib/libplist-2.0.a#$PLIST_A#g" \
-  -e "s#/opt/homebrew/lib/libcrypto.a#-L$FW/lib -lcrypto#g" \
-  -e "s#/opt/homebrew/lib/lib\(gst[a-z]*\|glib-2.0\|gobject-2.0\|intl\)\.dylib#-L$FW/lib -l\1#g" \
-  "$LINK"
+bash "$ROOT/tools/relink-engine.sh" "$LINK" "$FW" "$PLIST_A" "$BREW_PREFIX/lib"
 ( cd "$BUILD" && bash "$LINK" )
 install_name_tool -add_rpath "@executable_path/../Frameworks/GStreamer.framework/lib" "$BUILD/uxplay"
+
+# 闸门: 引擎依赖必须全部走 @rpath, 出现绝对路径就说明产物不是自包含的
+if otool -L "$BUILD/uxplay" | grep -vE "@rpath|/usr/lib/" | grep -qE "^[[:space:]]+[^[:space:]]+\.dylib"; then
+  echo "错误: 引擎仍存在非 @rpath 依赖, 产物无法自包含:"
+  otool -L "$BUILD/uxplay"
+  exit 1
+fi
 
 say "6/8 编译外壳(Objective-C: CLT 的 Swift 运行时没有 x86_64 切片)"
 rm -rf "$APP"
