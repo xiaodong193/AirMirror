@@ -217,3 +217,44 @@ macos_fill_screen returned 1
 **另一个坑**：通过 SSH 启动的 GUI 程序不在登录用户的图形会话里，窗口不会显示；
 `launchctl asuser` 也报 `Could not switch to audit session ... Operation not permitted`。
 真机自动化测试要取窗口截图时，得考虑这个限制。
+v1.1.3: 画面按原分辨率适配 + 网线投屏诊断。
+
+## 11. 扩展屏上画面被放大 -> 按源分辨率 1:1 显示
+
+AirPlay 镜像发的是固定分辨率(iPhone 通常 1080x1920)。原先把窗口拉到整个屏幕(扩展屏上就是 4K),
+等于把 1080p 放大 3.5 倍 —— 必然发糊, 鼠标移动时边缘还有插值抖动, 观感就是"不跟手"。
+
+新增 fit 模式(AM_SCREEN_MODE=fit, 由外壳的"画面适配"下拉框控制):
+- 目标缩放比 f = min(1, 工作区设备像素宽/源宽, 工作区设备像素高/源高)  => 只缩小, 绝不放大;
+- 窗口点尺寸 = 源像素 x f / backingScaleFactor => Retina 下就是源像素 1:1;
+- 居中于工作区, 四周留白。
+
+源分辨率取自 AirPlay 流的 video_geometry.width_source/height_source,
+在 video_renderer_choose_codec_and_size() 里拿到后传给 macos_fit_to_source()。
+
+## 12. 网线连接两台电脑能不能投屏: 取决于 mDNS, 不取决于媒体流
+
+AirPlay 分两步:
+1. 发现(找接收端): mDNS 组播(Bonjour)。UxPlay 在 macOS 上用 Apple Bonjour
+   (CMakeLists.txt:60 的 APPLE AND NOT USE_MDNS), 系统 mDNSResponder 会跨接口注册,
+   所以有线接口上也能被发现。
+2. 传输(传画面): TCP。接收端在所有接口监听, 跨网卡毫无问题, 且流量会自动优先走有线。
+
+真正的坑: **mDNS 组播在 169.254.x.x 链路本地地址上不工作**, 而两台电脑网线直接相连时
+双方拿到的正是链路本地地址 => 发送端根本发现不到本机(无线也一起失效)。
+
+所以:
+- 两台电脑都插在同一个交换机/路由器 -> 普通局域网 -> 可用;
+- 一台有线一台 Wi-Fi 且同一路由器 -> 可用, 媒体流自动走有线;
+- 网线对插 -> 默认不可用, 需加交换机, 或给有线口配常规网段 IP
+  (sudo ifconfig en1 inet 10.0.0.2 netmask 255.255.255.0)。
+
+为了不让人靠猜, 外壳加了网络诊断: 列出所有活动接口(区分有线/Wi-Fi, 标出链路本地),
+在"关于 AirMirror…"窗口和启动日志里给出结论与解法。
+
+实现踩坑:
+- 用 SCDynamicStore 读 "Setup:/Network/Interfaces/<name>" 的 IOPathMatch 来判 Wi-Fi,
+  在 SSH 会话里返回 NULL(读不到 Setup 域), 不可用;
+- macOS 的 CFDictionaryGetValue 只有 2 个参数(没有 out 参数), CFStringFind 的第 3 参是 CFRange
+  而不是比较标志 —— 这两个都踩过;
+- 最终改用 CoreWLAN: [CWInterface interfaceWithName:name] != nil 判定 Wi-Fi, 准确可靠。
