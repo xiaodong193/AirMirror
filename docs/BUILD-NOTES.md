@@ -313,3 +313,28 @@ queue max-size-buffers=3 max-size-time=200000000 max-size-bytes=4000000 leaky=do
 
 另外新增「投屏屏幕」下拉(AM_TARGET_SCREEN): 跟随窗口所在屏 / 指定第几块屏,
 扩展屏场景下可以明确指定铺满哪块屏。
+
+## 16. 花屏(乱码): leaky queue 放错位置, 丢掉了解码器的参考帧
+
+v1.1.4 真机投屏出现画面乱码/花屏。根因是上一节把
+`leaky=downstream` 的 queue 放在了**解码器之前**:
+
+~~~
+appsrc ! queue(leaky=downstream) ! parser ! decoder ! ...
+~~~
+
+丢掉的正是解码器的参考帧(I/P 帧), 解码器拿不到正确的参考 -> 直接花屏。
+v1.1.3 之前没有这个现象, 正是从引入这个 queue 开始的。
+
+正确做法 —— **丢帧只能发生在解码之后**:
+
+~~~
+appsrc ! queue(max-size-time=500ms, 不 leaky) ! parser ! decoder
+        ! queue(max-size-buffers=2, leaky=downstream) ! videoconvert ! videoscale ! sink
+~~~
+
+- 解码前的 queue: 绝不能 leaky, 只限制缓冲时长; 满了会反压回 appsrc(宁可等也不丢帧)。
+- 解码后的 queue: 丢的是已经解码好的旧帧, 不会花屏, 但能让显示端永远跟着最新帧走,
+  这才是低延迟的正确实现。
+
+低延迟的三个来源(按效果排序): 硬件解码 > 解码后 leaky queue > sink 关闭时钟同步。

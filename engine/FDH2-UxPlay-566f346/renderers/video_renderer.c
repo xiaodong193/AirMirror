@@ -378,7 +378,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
             if (jpeg_pipeline) {
                 g_string_append(launch, "jpegdec ");
             } else {
-                g_string_append(launch, "queue max-size-buffers=3 max-size-time=200000000 max-size-bytes=4000000 leaky=downstream ! ");
+                /* 解码前的 queue 绝不能丢帧: 丢掉的是解码器的参考帧, 会直接花屏。
+                   这里只限制缓冲时长, 满了会反压回 appsrc。 */
+                g_string_append(launch, "queue max-size-time=500000000 max-size-bytes=10000000 ! ");
                 g_string_append(launch, parser);
                 g_string_append(launch, " ! ");
                 if (!rtp) {
@@ -391,6 +393,10 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
             if (!rtp || jpeg_pipeline) {
                 g_string_append(launch, " ! ");
                 append_videoflip(launch, &videoflip[0], &videoflip[1]);
+                /* 解码之后才丢过期帧: 丢的是已经解码好的画面, 不会花屏,
+                   但能让显示端永远跟着最新帧走, 这才是低延迟的正确做法。 */
+                g_string_append(launch, "queue max-size-buffers=2 max-size-time=100000000 "
+                                        "max-size-bytes=4000000 leaky=downstream ! ");
                 g_string_append(launch, converter);
                 g_string_append(launch, " ! ");
                 g_string_append(launch, "videoscale method=lanczos ! ");
