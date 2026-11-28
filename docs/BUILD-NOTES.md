@@ -123,3 +123,63 @@ Quartz `CGWindowListCopyWindowInfo`（查窗口）+ `dns-sd -B/-L _airplay._tcp`
 - 真实 Intel + macOS 12.7.6 机器上的运行（本仓库所有实测都在 Apple Silicon 上用 Rosetta 模拟）；
 - 真正的投屏画面链路（收流 → 解码 → 显示）从未端到端跑过，需要真实发送端设备；
 - 停止/重启按钮的完整点击周期（自动化被上述 AX 问题阻断）。
+
+## 9. 真机反馈后的三项改进（画质 / 延迟 / 全屏）
+
+在真实 Monterey 机器上使用后反馈：画面偏灰不够清晰、鼠标有延迟感、没有全屏。
+逐条查源码后确认了成因，并做了对应改动。
+
+### 9.1 画质：macOS 上视频是 limited range，天然发灰
+
+UxPlay 的 `CMakeLists.txt` 里：
+
+~~~
+if( UNIX AND NOT APPLE )
+  add_definitions( -DFULL_RANGE_RGB_FIX )
+endif()
+~~~
+
+即 `FULL_RANGE_RGB_FIX` **只在非 Apple 平台定义**，所以 macOS 上 `srgb_fix` 默认是 false，
+视频按 limited range(16-235) 显示 —— 这就是「发灰、不清晰」的直接原因。
+修法：给引擎传 `-srgb`；同时把 macOS 上的 `SRGB_FIX` caps 改成不锁死像素格式
+（原来的 `colorimetry=sRGB,format=RGBx` 在 macOS 上可能协商失败导致黑屏，
+改成只写 `colorimetry=sRGB`，让 sink 自己协商格式）。
+
+另外 `videoscale` 默认是 bilinear(1)，缩放时偏糊，已改成 `method=lanczos`。
+
+### 9.2 延迟：帧率上限、软解码、时钟同步
+
+- UxPlay 默认 `-fps 30`（`display[3]`），已改成 60；
+- 默认解码器是 `decodebin`（通常落到软件解码 `avdec_h264`），
+  改成 `-vd vtdec`（VideoToolbox 硬件解码，Intel 的 H.264/HEVC 硬解也走它）；
+- `-vsync no` 可以关掉显示时钟同步，延迟再降一点，但可能轻微抖动，所以默认关。
+
+### 9.3 全屏：macOS 上 `-fs` 根本不管用
+
+踩了三个坑才做对：
+
+1. **UxPlay 的 `-fs` 只对 Linux/Windows 的 sink 生效**：
+   `uxplay.cpp` 里只在 waylandsink / vaapisink / kmssink / d3d11 / d3d12 分支里拼
+   `fullscreen=true`。而 macOS 的 `osxvideosink` **根本没有 fullscreen 属性**
+   （gst-inspect 确认），所以传 `-fs` 没有任何效果。
+2. **`retrieve-embedded-window` 信号在 `GstOSXVideoSink` 上不存在**：
+   拿不到 GstMacOSXWindow 指针，这条路走不通（glib 会报「signal name is invalid」）。
+3. **`toggleFullScreen:` 会把进程打崩**：GstMacOSXWindow 不支持 macOS 原生全屏，
+   调用它抛 ObjC 异常，没人接就直接 abort（实测 SIGABRT）。
+
+**最终方案**：在 uxplay 进程内用 Objective-C 找到 GStreamer 创建的视频窗口，
+把它 `setFrame:` 成主屏的 `visibleFrame`（铺满工作区，不遮菜单栏和 Dock），
+见 `renderers/macos_window.m`。所有 Cocoa 调用都包在 `@try/@catch` 里，
+任何异常都不会影响投屏主流程（返回 -1 即放弃）。
+
+### 9.4 顺带踩到的 CMake 坑
+
+顶层 `CMakeLists.txt` 里的 `add_definitions(-DGST_MACOS)` **不会传递到 renderers 子目录**
+（实测 renderers 的 `flags.make` 里没有这个宏），所以判断 macOS 时要用编译期一定成立的
+`__APPLE__`，不能依赖 `GST_MACOS`。
+
+### 9.5 构建流程上的一处修正
+
+`make` 的链接步骤会失败——因为此刻的 `link.txt` 还是 CMake 生成的原始版本，
+指向 Homebrew 的 arm64 库。正确流程是：`make`（忽略链接失败，但要确认 .o 产物存在）
+→ 改写 `link.txt` → 手动执行链接 → 补 rpath。`build-monterey.sh` 已按此流程调整。

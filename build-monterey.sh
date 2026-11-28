@@ -118,7 +118,13 @@ PKG_CONFIG_PATH="$PCDIR" cmake -S "$ROOT/engine/FDH2-UxPlay-566f346" -B "$BUILD"
   -DCMAKE_OSX_DEPLOYMENT_TARGET=$MINOS \
   -DCMAKE_C_FLAGS="-I$OPENSSL_INC -L$FW/lib" \
   -DPKG_CONFIG_PATH="$PCDIR"
-make -C "$BUILD" -j"$(sysctl -n hw.ncpu)"
+# 注意: 此刻 make 的链接步骤会失败——链接命令还指向 Homebrew 的 arm64 库。
+# 我们在下面改写 link.txt 后手动链接, 所以这里允许 make 失败, 但必须确认编译产物存在。
+if ! make -C "$BUILD" -j"$(sysctl -n hw.ncpu)"; then
+  echo "make 结束(链接阶段失败是预期的, 下面会改写链接命令后手动链接)"
+fi
+[ -f "$BUILD/CMakeFiles/uxplay.dir/uxplay.cpp.o" ] || { echo "引擎编译失败"; exit 1; }
+[ -f "$BUILD/renderers/CMakeFiles/renderers.dir/video_renderer.c.o" ] || { echo "渲染器编译失败"; exit 1; }
 
 # 引擎默认链接指向 Homebrew 的库(arm64 的, 也不在包内), 换成包内框架的 dylib
 # 改写逻辑见 tools/relink-engine.sh, 里面有 BSD sed 的坑和两道闸门
