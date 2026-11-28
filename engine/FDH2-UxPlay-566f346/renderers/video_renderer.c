@@ -538,6 +538,7 @@ void video_renderer_resume() {
 #include <stdio.h>
 int macos_fill_screen(void);
 int macos_fit_to_source(int src_w, int src_h);
+int macos_toggle_fullscreen(void);
 int macos_aspect_close(int src_w, int src_h);
 
 /* 引擎 stdout 在非 tty(后台/管道)时是全缓冲, 日志抓不到,
@@ -579,9 +580,11 @@ static gboolean macos_fullscreen_try(gpointer data) {
     const char *mode = getenv("AM_SCREEN_MODE");
     int want_fit = 0;
     int want_stretch = 0;
+    int want_fullscreen = 0;
     if (mode) {
         if (strcmp(mode, "fit") == 0) want_fit = 1;
         else if (strcmp(mode, "stretch") == 0) want_stretch = 1;
+        else if (strcmp(mode, "fullscreen") == 0) want_fullscreen = 1;
         else if (strcmp(mode, "auto") == 0) {
             /* auto = 铺满并保持比例(用户要的"占满全部屏幕");
                需要绝对锐利时在界面里显式选"按原分辨率" */
@@ -594,7 +597,31 @@ static gboolean macos_fullscreen_try(gpointer data) {
     if (sink) {
         g_object_set(G_OBJECT(sink), "force-aspect-ratio", want_stretch ? FALSE : TRUE, NULL);
     }
-    int r = want_fit ? macos_fit_to_source(macos_src_w, macos_src_h) : macos_fill_screen();
+    int r;
+    if (want_fullscreen) {
+        r = macos_toggle_fullscreen();
+    } else {
+        r = want_fit ? macos_fit_to_source(macos_src_w, macos_src_h) : macos_fill_screen();
+    }
+    if (want_fullscreen) {
+        macos_dump_state(mode, want_fit, r, macos_src_w, macos_src_h);
+        macos_fullscreen_tries++;
+        if (r == 1) {
+            if (macos_fullscreen_tries == 1) {
+                logger_log(logger, LOGGER_INFO, "macOS: video window entered native full screen");
+            }
+            if (macos_fullscreen_tries >= 150) return G_SOURCE_REMOVE;
+            return G_SOURCE_CONTINUE;
+        }
+        if (r < 0) {
+            logger_log(logger, LOGGER_WARNING, "macOS: native full screen not supported, falling back to fill");
+            r = macos_fill_screen();
+        } else {
+            macos_fullscreen_tries++;
+            if (macos_fullscreen_tries >= 150) return G_SOURCE_REMOVE;
+            return G_SOURCE_CONTINUE;
+        }
+    }
     if (want_fit && r != 1) {
         /* fit 失败(没有源尺寸/找不到窗口)时必须回退到铺满, 不能什么都不做 */
         logger_log(logger, LOGGER_WARNING,

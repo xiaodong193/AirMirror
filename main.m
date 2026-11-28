@@ -299,7 +299,7 @@ static void StartEngine(void) {
     NSString *name = [gNameField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     EngineOptions *opt = [[EngineOptions alloc] init];
     opt.serverName = name;
-    NSArray *modes = @[@"fill", @"fit", @"stretch"];
+    NSArray *modes = @[@"fullscreen", @"fill", @"fit", @"stretch"];
     NSInteger smi = gScreenModePop.indexOfSelectedItem;
     opt.screenMode = (smi >= 0 && smi < (NSInteger)modes.count) ? modes[smi] : @"fill";
     opt.targetScreen = (gScreenPop.indexOfSelectedItem > 0) ? (gScreenPop.indexOfSelectedItem - 1) : -1;
@@ -383,7 +383,8 @@ static void ShowMainWindow(void) {
     NSTextField *modeLabel = [NSTextField labelWithString:@"画面适配："];
     modeLabel.font = [NSFont systemFontOfSize:12];
     gScreenModePop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 250, 24) pullsDown:NO];
-    [gScreenModePop addItemWithTitle:@"铺满整屏（占满全部屏幕）"];
+    [gScreenModePop addItemWithTitle:@"macOS 原生全屏（full screen，独占整屏）"];
+    [gScreenModePop addItemWithTitle:@"铺满工作区（不独占整屏）"];
     [gScreenModePop addItemWithTitle:@"按原分辨率 1:1（最清晰，四周留白）"];
     [gScreenModePop addItemWithTitle:@"拉伸铺满（无黑边，会变形）"];
     gScreenModePop.font = [NSFont systemFontOfSize:12];

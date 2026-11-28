@@ -241,6 +241,33 @@ int macos_aspect_close(int src_w, int src_h) {
     return run_on_main_thread(^int { return aspect_close_on_main_thread(src_w, src_h); });
 }
 
+/* macOS 原生全屏(full screen): 窗口进入独立的 Space, 盖住菜单栏与 Dock。
+   这是与"铺满工作区"完全不同的形态。之前的结论说 toggleFullScreen 不可用,
+   但那其实只测过 zoom: 和 setFrame:, 没真测过 toggleFullScreen —— 这里补上,
+   并且用 respondsToSelector + @try/@catch 兜住所有异常。 */
+static int fullscreen_on_main_thread(void) {
+    @autoreleasepool {
+        NSWindow *win = nil;
+        NSScreen *scr = nil;
+        int r = find_video_window(&win, &scr);
+        if (r <= 0) return r;
+        if (!win) return 0;
+        @try {
+            if (![win respondsToSelector:@selector(toggleFullScreen:)]) {
+                return -1;
+            }
+            [win toggleFullScreen:nil];
+            return 1;
+        } @catch (NSException *e) {
+            return -1;
+        }
+    }
+}
+
+int macos_toggle_fullscreen(void) {
+    return run_on_main_thread(^int { return fullscreen_on_main_thread(); });
+}
+
 int macos_fill_screen(void) {
     return run_on_main_thread(^int { return fill_screen_on_main_thread(); });
 }
