@@ -51,10 +51,11 @@ void video_renderer_set_window_handle(uintptr_t handle) {
 #ifdef X_DISPLAY_FIX
 #include <gst/video/navigation.h>
 #include "x_display_fix.h"
-static bool fullscreen = false;
 static bool alt_keypress = false;
 static unsigned char X11_search_attempts = 0;
 #endif
+/* fullscreen is also used on macOS (macos_request_fullscreen below) */
+static bool fullscreen = false;
 
 static GstClockTime gst_video_pipeline_base_time = GST_CLOCK_TIME_NONE;
 static logger_t *logger = NULL;
@@ -392,7 +393,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                 append_videoflip(launch, &videoflip[0], &videoflip[1]);
                 g_string_append(launch, converter);
                 g_string_append(launch, " ! ");
-                g_string_append(launch, "videoscale ! ");
+                g_string_append(launch, "videoscale method=lanczos ! ");
                 if (jpeg_pipeline) {
                     g_string_append(launch, " imagefreeze allow-replace=TRUE ! textoverlay name=metadata_overlay ! ");
                 }
@@ -451,9 +452,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                  g_object_set(G_OBJECT(renderer_type[i]->textsrc), "text", "", "shaded-background", TRUE, "font-desc", "Sans, 16",  NULL);
             }
         }	
+        fullscreen = initial_fullscreen;
 #ifdef X_DISPLAY_FIX
         use_x11 = (strstr(videosink, "xvimagesink") || strstr(videosink, "ximagesink") || auto_videosink);
-        fullscreen = initial_fullscreen;
         renderer_type[i]->server_name = server_name;
         renderer_type[i]->gst_window = NULL;
         renderer_type[i]->use_x11 = false;
@@ -521,6 +522,36 @@ void video_renderer_resume() {
         gst_video_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);
     }
 }
+
+#ifdef __APPLE__
+/* macOS: fill the screen with the GStreamer video window.
+ * The implementation lives in renderers/macos_window.m (Objective-C). */
+int macos_fill_screen(void);
+static int macos_fullscreen_tries = 0;
+
+static gboolean macos_fullscreen_try(gpointer data) {
+    int r = macos_fill_screen();
+    if (r == 1) {
+        logger_log(logger, LOGGER_INFO, "macOS: video window filled the screen");
+        return G_SOURCE_REMOVE;
+    }
+    macos_fullscreen_tries++;
+    if (r < 0) {
+        logger_log(logger, LOGGER_WARNING, "macOS: could not resize the video window, giving up");
+        return G_SOURCE_REMOVE;
+    }
+    if (macos_fullscreen_tries < 30) {
+        return G_SOURCE_CONTINUE;
+    }
+    logger_log(logger, LOGGER_WARNING, "macOS: no video window found to fill the screen");
+    return G_SOURCE_REMOVE;
+}
+
+static void macos_request_fullscreen(GstElement *pipeline) {
+    macos_fullscreen_tries = 0;
+    g_timeout_add(200, macos_fullscreen_try, pipeline);
+}
+#endif
 
 void video_renderer_start() {
     GstState state;
@@ -1114,6 +1145,11 @@ int video_renderer_choose_codec_and_size (bool video_is_jpeg, bool video_is_h265
     }
     logger_log(logger, LOGGER_DEBUG, "video_pipeline state change from %s to %s\n",
                gst_element_state_get_name (old_state),gst_element_state_get_name (new_state));
+#ifdef __APPLE__
+    if (fullscreen) {
+        macos_request_fullscreen(renderer->pipeline);
+    }
+#endif
     gst_video_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);
 
     /* destroy unused renderers */

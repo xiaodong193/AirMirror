@@ -90,7 +90,12 @@
 #define MIN_PASSWORD_LENGTH 4
 #define DEFAULT_PLAYBIN_VERSION 3
 #define BT709_FIX "capssetter caps=\"video/x-h264, colorimetry=bt709\""
-#define SRGB_FIX  " ! video/x-raw,colorimetry=sRGB,format=RGBx ! "
+#ifdef GST_MACOS
+  /* on macOS let the video sink negotiate its own pixel format */
+  #define SRGB_FIX  " ! video/x-raw,colorimetry=sRGB ! "
+#else
+  #define SRGB_FIX  " ! video/x-raw,colorimetry=sRGB,format=RGBx ! "
+#endif
 #ifdef FULL_RANGE_RGB_FIX
   #define DEFAULT_SRGB_FIX true
 #else

@@ -41,6 +41,11 @@ if [ -n "$LEFTOVER" ]; then
   exit 1
 fi
 
+# macOS: renderers 库用 Cocoa 来调整视频窗口, 链接时需要带上 Cocoa
+if [ "$(uname -s)" = "Darwin" ] && ! grep -q -- "-framework Cocoa" "$LINK"; then
+  sed -i.bak -E 's#^(.*)$# -framework Cocoa#' "$LINK"
+fi
+
 # 闸门 2: 必须有 crypto(否则 AirPlay 配对握手会失败)
 if ! grep -q -- "-lcrypto" "$LINK"; then
   echo "错误: 链接命令里没有 -lcrypto"

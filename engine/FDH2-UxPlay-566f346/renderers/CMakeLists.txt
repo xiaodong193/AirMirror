@@ -45,13 +45,23 @@ pkg_check_modules(GST REQUIRED    gstreamer-1.0>=1.4
                                   gstreamer-app-1.0>=1.4
 )
 
-add_library( renderers
-             STATIC
-             audio_renderer.c
-             video_renderer.c
-             mux_renderer.c )
+set( RENDERER_SOURCES
+     audio_renderer.c
+     video_renderer.c
+     mux_renderer.c )
+
+if( APPLE )
+  # macos_window.m: 让 GStreamer 的视频窗口铺满屏幕工作区
+  list( APPEND RENDERER_SOURCES macos_window.m )
+endif()
+
+add_library( renderers STATIC ${RENDERER_SOURCES} )
 
 target_link_libraries ( renderers PUBLIC airplay )
+
+if( APPLE )
+  target_link_libraries ( renderers PUBLIC "-framework Cocoa" )
+endif()
 
 # hacks to fix cmake confusion due to links in path with macOS FrameWorks
 

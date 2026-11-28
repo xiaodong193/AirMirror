@@ -19,20 +19,44 @@ static NSString *ResolveEnginePath(void) {
     return nil;
 }
 
+/* 引擎参数配置(对应 UxPlay 命令行选项) */
+@interface EngineOptions : NSObject
+@property (nonatomic, copy) NSString *serverName;
+@property (nonatomic) BOOL fullscreen;  /* -fs        投屏窗口全屏 */
+@property (nonatomic) BOOL srgb;        /* -srgb      全色域 0-255, 画面不发灰 */
+@property (nonatomic) BOOL highFps;     /* -fps 60    允许更高帧率, 更跟手 */
+@property (nonatomic) BOOL hwDecode;    /* -vd vtdec  VideoToolbox 硬件解码 */
+@property (nonatomic) BOOL lowLatency;  /* -vsync no  关闭时钟同步, 延迟更低 */
+@end
+
+@implementation EngineOptions
+- (instancetype)init {
+    if ((self = [super init])) {
+        _serverName = @"AirMirror";
+        _fullscreen = YES;
+        _srgb = YES;
+        _highFps = YES;
+        _hwDecode = YES;
+        _lowLatency = NO;
+    }
+    return self;
+}
+@end
+
 @interface EngineRunner : NSObject
 @property (nonatomic, copy) NSString *binaryPath;
 @property (nonatomic, strong) NSTask *task;
 @property (nonatomic, copy) void (^onLog)(NSString *);
 @property (nonatomic, copy) void (^onExit)(int);
 - (BOOL)isRunning;
-- (BOOL)startWithServerName:(NSString *)name;
+- (BOOL)startWithOptions:(EngineOptions *)opt;
 - (void)stop;
 @end
 
 @implementation EngineRunner
 - (BOOL)isRunning { return self.task != nil && self.task.isRunning; }
 
-- (BOOL)startWithServerName:(NSString *)name {
+- (BOOL)startWithOptions:(EngineOptions *)opt {
     if (self.isRunning) return NO;
     // 清理残留引擎进程
     NSTask *pg = [[NSTask alloc] init];
@@ -59,7 +83,12 @@ static NSString *ResolveEnginePath(void) {
     NSTask *t = [[NSTask alloc] init];
     t.launchPath = self.binaryPath;
     NSMutableArray *args = [NSMutableArray arrayWithObjects:@"-p", [NSString stringWithFormat:@"%d", port], nil];
-    if (name.length) [args addObjectsFromArray:@[@"-n", name]];
+    if (opt.serverName.length) [args addObjectsFromArray:@[@"-n", opt.serverName]];
+    if (opt.fullscreen) [args addObject:@"-fs"];
+    if (opt.srgb) [args addObject:@"-srgb"];
+    if (opt.highFps) [args addObjectsFromArray:@[@"-fps", @"60"]];
+    if (opt.hwDecode) [args addObjectsFromArray:@[@"-vd", @"vtdec"]];
+    if (opt.lowLatency) [args addObjectsFromArray:@[@"-vsync", @"no"]];
     t.arguments = args;
     // 注入环境:引擎依赖与 App 同目录的 GStreamer.framework
     NSMutableDictionary *env = [[[NSProcessInfo processInfo] environment] mutableCopy];
@@ -125,6 +154,7 @@ static EngineRunner *gEngine = nil;
 static NSTextField *gStatusDot, *gStatusText, *gNameField;
 static NSTextView *gLogView;
 static NSButton *gStartButton;
+static NSButton *gFullscreenBtn, *gSrgbBtn, *gHighFpsBtn, *gHwDecodeBtn, *gLowLatencyBtn;
 static NSStatusItem *gStatusItem;
 static NSMenu *gStatusMenu;
 static NSMenuItem *gToggleItem;
@@ -166,7 +196,14 @@ static void StartEngine(void) {
         RefreshStatusItem();
     };
     NSString *name = [gNameField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    BOOL ok = [gEngine startWithServerName:name];
+    EngineOptions *opt = [[EngineOptions alloc] init];
+    opt.serverName = name;
+    opt.fullscreen = (gFullscreenBtn.state == NSControlStateValueOn);
+    opt.srgb = (gSrgbBtn.state == NSControlStateValueOn);
+    opt.highFps = (gHighFpsBtn.state == NSControlStateValueOn);
+    opt.hwDecode = (gHwDecodeBtn.state == NSControlStateValueOn);
+    opt.lowLatency = (gLowLatencyBtn.state == NSControlStateValueOn);
+    BOOL ok = [gEngine startWithOptions:opt];
     if (ok) { SetStatus(NSColor.systemGreenColor, @"服务已启动，等待投屏…"); gStartButton.title = @"停止投屏服务"; }
     else SetStatus(NSColor.systemRedColor, @"服务启动失败，请查看运行日志");
     RefreshStatusItem();
@@ -189,7 +226,7 @@ static void ShowMainWindow(void) {
 @implementation AppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     // 窗口
-    gWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,480,540)
+    gWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,500,680)
                                           styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
                                             backing:NSBackingStoreBuffered defer:NO];
     gWindow.title = @"AirMirror 投屏接收";
@@ -228,6 +265,20 @@ static void ShowMainWindow(void) {
     nameRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     nameRow.spacing = 8;
 
+    // 显示 / 画质 / 延迟 选项(改完需要重启投屏服务才生效)
+    NSStackView *optStack = [NSStackView stackViewWithViews:@[]];
+    optStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    optStack.alignment = NSLayoutAttributeLeading;
+    optStack.spacing = 3;
+    gFullscreenBtn = [self switchBox:@"投屏窗口全屏" on:YES];
+    gSrgbBtn = [self switchBox:@"画质增强(全色域 sRGB)" on:YES];
+    gHighFpsBtn = [self switchBox:@"允许 60 帧(画面更跟手)" on:YES];
+    gHwDecodeBtn = [self switchBox:@"硬件解码(VideoToolbox,延迟更低)" on:YES];
+    gLowLatencyBtn = [self switchBox:@"最低延迟(关闭时钟同步,可能轻微抖动)" on:NO];
+    for (NSButton *b in @[gFullscreenBtn, gSrgbBtn, gHighFpsBtn, gHwDecodeBtn, gLowLatencyBtn]) {
+        [optStack addArrangedSubview:b];
+    }
+
     NSTextField *logLabel = [NSTextField labelWithString:@"运行日志"];
     logLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
 
@@ -257,15 +308,17 @@ static void ShowMainWindow(void) {
     [content addArrangedSubview:tip];
     [content addArrangedSubview:sep1];
     [content addArrangedSubview:nameRow];
+    [content addArrangedSubview:optStack];
     [content addArrangedSubview:sep2];
     [content addArrangedSubview:logLabel];
     [content addArrangedSubview:scroll];
     [content addArrangedSubview:gStartButton];
-    for (NSView *v in @[tip, sep1, sep2, scroll])
+    for (NSView *v in @[tip, sep1, sep2, scroll, optStack])
         [[v widthAnchor] constraintEqualToAnchor:content.widthAnchor constant:-36].active = YES;
 
     AppendLog(@"[--:--:--] 提示：首次投屏时 macOS 可能弹出防火墙询问，请选择「允许」。");
     AppendLog(@"[--:--:--] 投屏画面将以独立窗口显示，断开后可关闭该窗口。");
+    AppendLog(@"[--:--:--] 上方开关改完后，点一次「停止/启动投屏服务」生效。");
 
     // 菜单栏
     gStatusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
@@ -294,6 +347,14 @@ static void ShowMainWindow(void) {
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)f { if (!f) ShowMainWindow(); return YES; }
 - (void)applicationWillTerminate:(NSNotification *)n { if (gEngine) [gEngine stop]; }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
+- (NSButton *)switchBox:(NSString *)title on:(BOOL)on {
+    NSButton *b = [[NSButton alloc] init];
+    b.buttonType = NSButtonTypeSwitch;
+    b.title = title;
+    b.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    b.font = [NSFont systemFontOfSize:12];
+    return b;
+}
 - (void)toggleEngine { gEngine.isRunning ? StopEngine() : StartEngine(); }
 - (void)showMain { ShowMainWindow(); }
 @end
