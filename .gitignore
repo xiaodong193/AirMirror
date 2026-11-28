@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# 构建产物（体积大，不入库；Releases 里提供下载）
+cross/
+AirMirror.app/
+AirMirror.zip
+
+# 引擎构建目录
+engine/build/
+engine/build-x64/
+
+# 本地临时件
+*.log
