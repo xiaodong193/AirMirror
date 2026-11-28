@@ -183,3 +183,37 @@ endif()
 `make` 的链接步骤会失败——因为此刻的 `link.txt` 还是 CMake 生成的原始版本，
 指向 Homebrew 的 arm64 库。正确流程是：`make`（忽略链接失败，但要确认 .o 产物存在）
 → 改写 `link.txt` → 手动执行链接 → 补 rpath。`build-monterey.sh` 已按此流程调整。
+
+## 10. 真机(Monterey 12.7.6)暴露的窗口操作坑 —— 必须在主线程改窗口
+
+v1.1.1 在 macOS 27 上验证通过，但在**真实 Monterey 12.7.6** 上全屏功能是**完全失效**的
+（macos_fill_screen 返回 -1，窗口保持原样）。逐行追踪定位到：
+
+~~~
+S1 isMainThread=0
+S7 setFrame:display:NO EXC NSInternalInconsistencyException:
+   "NSWindow drag regions should only be invalidated on the Main Thread!"
+~~~
+
+**原因**：UxPlay 通过 `g_timeout_add` 在 GLib 主循环线程里调用铺屏函数，
+而该线程**不是 Cocoa 主线程**；AppKit 的窗口几何变更（`setFrame:`）强制要求主线程，
+于是在 Monterey 上抛异常。macOS 27 上恰好没有触发这个断言，所以本地测不出来 ——
+**只有真机能暴露**。
+
+**修法**：把整个窗口操作 `dispatch_async` 到 Cocoa 主线程执行，用信号量等待结果（2 秒超时）。
+修完在真机验证：
+
+~~~
+macos_fill_screen returned 1
+[AFTER] frame=(0,87,1440x788)  visibleFrame=(0,87,1440x788)   # 完全铺满
+~~~
+
+**其它真机限制**（同样只在 Monterey 上暴露）：
+
+- `toggleFullScreen:` 抛异常并把进程 abort 掉 → 不能用；
+- `zoom:` 抛 `NSInternalInconsistencyException` → 不能用；
+- `setFrame:display:YES` 即使在主线程也抛异常 → 一律用 `display:NO` 落定 frame。
+
+**另一个坑**：通过 SSH 启动的 GUI 程序不在登录用户的图形会话里，窗口不会显示；
+`launchctl asuser` 也报 `Could not switch to audit session ... Operation not permitted`。
+真机自动化测试要取窗口截图时，得考虑这个限制。

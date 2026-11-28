@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>AirMirror 延迟测试</title>
+<style>
+  body { margin:0; background:#101014; color:#fff; font-family: -apple-system, "PingFang SC", sans-serif; overflow:hidden; }
+  .wrap { display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; gap:28px; }
+  #clock { font-size:96px; font-variant-numeric:tabular-nums; letter-spacing:2px; }
+  #fps { font-size:28px; color:#7cf; }
+  #pos { font-size:28px; color:#fd7; }
+  #box { width:220px; height:220px; border-radius:24px; background:#2a6; display:flex; align-items:center; justify-content:center; font-size:28px; }
+  #hint { font-size:22px; color:#999; }
+  #grid { position:absolute; inset:0; background-image:
+      linear-gradient(rgba(255,255,255,.10) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.10) 1px, transparent 1px);
+    background-size: 100px 100px; }
+</style>
+</head>
+<body>
+<div id="grid"></div>
+<div class="wrap">
+  <div id="clock">--:--:--.---</div>
+  <div id="fps">fps: --</div>
+  <div id="pos">mouse: --</div>
+  <div id="box">移动方块</div>
+  <div id="hint">投到 AirMirror 后：看时钟是否跳秒跟手、方块移动是否连贯、鼠标坐标是否实时</div>
+</div>
+<script>
+  const clock = document.getElementById('clock');
+  const fpsEl = document.getElementById('fps');
+  const posEl = document.getElementById('pos');
+  const box = document.getElementById('box');
+  let frames = 0, lastFps = performance.now(), t0 = lastFps;
+  function tick(){
+    const d = new Date();
+    const p = n => String(n).padStart(2,'0');
+    clock.textContent = p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())+'.'+String(d.getMilliseconds()).padStart(3,'0');
+    frames++;
+    const now = performance.now();
+    if (now - lastFps >= 1000) {
+      fpsEl.textContent = '本机渲染 fps: ' + Math.round(frames * 1000 / (now - lastFps));
+      lastFps = now; frames = 0;
+    }
+    const x = (Math.sin(now / 700) * 0.5 + 0.5);
+    box.style.transform = 'translateX(' + (x * 60) + 'vw)';
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+  document.addEventListener('mousemove', e => {
+    posEl.textContent = 'mouse: ' + e.clientX + ',' + e.clientY;
+  });
+</script>
+</body>
+</html>
