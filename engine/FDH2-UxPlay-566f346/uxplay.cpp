@@ -2716,6 +2716,9 @@ extern "C" int video_set_codec_and_size(void *cls, video_codec_t codec, unsigned
 extern "C" void display_pin(void *cls, char *pin) {
     int margin = 10;
     int spacing = 3;
+    /* AirMirror: 单独一行输出 PIN, 供外壳正则抓取并大字显示(ASCII 大字图不便解析) */
+    LOGI("AIRMIRROR_PIN=%s", pin);
+    fflush(stdout);
     char *image = create_pin_display(pin, margin, spacing);
     if (!image) {
         LOGE("create_pin_display could not create pin image, pin = %s", pin);
@@ -3422,6 +3425,9 @@ void real_main (int argc, char *argv[]) {
 #else
 int main (int argc, char *argv[]) {
 #endif
+    /* AirMirror: stdout 接到管道(外壳读日志)时默认是全缓冲, 日志(尤其是 PIN)
+       会一直压在缓冲区里看不到。改成按行刷新, 保证外壳能立即拿到日志与 PIN。 */
+    setlinebuf(stdout);
     std::vector<char> server_hw_addr;
     std::string config_file = "";
 

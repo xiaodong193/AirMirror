@@ -97,9 +97,13 @@ static NSString *NetworkSummary(void) {
 @property (nonatomic, copy) NSString *screenMode;  /* fill=铺满整屏 fit=1:1原分辨率 stretch=拉伸铺满 auto=自动 */
 @property (nonatomic) NSInteger targetScreen;  /* 投到哪块屏: -1=跟随窗口, 0=主屏, 1=第二块... */
 @property (nonatomic) BOOL srgb;        /* -srgb      全色域 0-255, 画面不发灰 */
-@property (nonatomic) BOOL highFps;     /* -fps 60    允许更高帧率, 更跟手 */
 @property (nonatomic) BOOL hwDecode;    /* -vd vtdec  VideoToolbox 硬件解码 */
-@property (nonatomic) BOOL lowLatency;  /* -vsync no  关闭时钟同步, 延迟更低 */
+@property (nonatomic, copy) NSString *videoSize;  /* -s wxh[@60] 请求发送端分辨率; nil=引擎默认 */
+@property (nonatomic) NSInteger frameRate;        /* -fps 30/60 */
+@property (nonatomic) BOOL h265;                  /* -h265      请求 H.265(HEVC) */
+@property (nonatomic, copy) NSString *vsync;      /* -vsync no/0/100/200; nil=不传(引擎默认同步) */
+@property (nonatomic) BOOL pin;                   /* -pin       连接需要 4 位 PIN */
+@property (nonatomic) BOOL p2p;                   /* -p2p       AWDL 点对点(自动带 PIN) */
 @end
 
 @implementation EngineOptions
@@ -109,9 +113,13 @@ static NSString *NetworkSummary(void) {
         _screenMode = @"fill";
         _targetScreen = -1;
         _srgb = YES;
-        _highFps = YES;
         _hwDecode = YES;
-        _lowLatency = YES;  /* 默认开: 投屏要跟手; 画面偶尔轻微抖动可关掉 */
+        _videoSize = @"1920x1080";  /* 引擎默认也是 1080p60, 这里显式请求, 避免落到 4K */
+        _frameRate = 60;
+        _h265 = NO;
+        _vsync = @"no";             /* 默认最低延迟: 关闭时钟同步 */
+        _pin = NO;
+        _p2p = NO;
     }
     return self;
 }
@@ -160,10 +168,22 @@ static NSString *NetworkSummary(void) {
     if (opt.serverName.length) [args addObjectsFromArray:@[@"-n", opt.serverName]];
     /* 两种画面模式都需要引擎在收到视频后自动调整窗口 */
     [args addObject:@"-fs"];
+    /* -s 的 @r 后缀必须与 -fps 一致, 否则会出现"选 30 帧却按 @60 协商"的矛盾 */
+    if (opt.videoSize.length)
+        [args addObjectsFromArray:@[@"-s", [NSString stringWithFormat:@"%@@%ld", opt.videoSize, (long)opt.frameRate]]];
+    [args addObjectsFromArray:@[@"-fps", [NSString stringWithFormat:@"%ld", (long)opt.frameRate]]];
     if (opt.srgb) [args addObject:@"-srgb"];
-    if (opt.highFps) [args addObjectsFromArray:@[@"-fps", @"60"]];
     if (opt.hwDecode) [args addObjectsFromArray:@[@"-vd", @"vtdec"]];
-    if (opt.lowLatency) [args addObjectsFromArray:@[@"-vsync", @"no"]];
+    if (opt.h265) [args addObject:@"-h265"];
+    /* -p2p 只在 macOS + Bonjour 下可用, 且必须与 -pin 同时使用 */
+    if (opt.pin || opt.p2p) [args addObject:@"-pin"];
+    if (opt.p2p) [args addObject:@"-p2p"];
+    if (opt.vsync.length) {
+        [args addObjectsFromArray:@[@"-vsync", opt.vsync]];
+        /* 最低延迟档: 把上报给发送端的音频缓冲从 0.25s 降到 0.15s(实验性) */
+        if ([opt.vsync isEqualToString:@"no"])
+            [args addObjectsFromArray:@[@"-al", @"0.15"]];
+    }
     t.arguments = args;
     // 注入环境:引擎依赖与 App 同目录的 GStreamer.framework
     NSMutableDictionary *env = [[[NSProcessInfo processInfo] environment] mutableCopy];
@@ -241,8 +261,9 @@ static int gEngineRestartCount = 0;
 static NSTextField *gStatusDot, *gStatusText, *gNameField;
 static NSTextView *gLogView;
 static NSButton *gStartButton;
-static NSPopUpButton *gScreenModePop, *gScreenPop;
-static NSButton *gSrgbBtn, *gHighFpsBtn, *gHwDecodeBtn, *gLowLatencyBtn;
+static NSPopUpButton *gScreenModePop, *gScreenPop, *gResPop, *gFpsPop, *gCodecPop, *gVsyncPop;
+static NSButton *gSrgbBtn, *gHwDecodeBtn, *gPinBtn, *gP2PBtn;
+static NSTextField *gPinLabel;
 static NSStatusItem *gStatusItem;
 static NSMenu *gStatusMenu;
 static NSMenuItem *gToggleItem;
@@ -258,6 +279,58 @@ static void AppendLog(NSString *raw) {
     [gLogView scrollToEndOfDocument:nil];
 }
 
+/* 4 位 PIN 用大号红字显示 + 响一声, 避免用户在日志里翻找 */
+static void ShowPin(NSString *pin) {
+    if (!pin.length) return;
+    gPinLabel.stringValue = [NSString stringWithFormat:@"PIN 码：%@", pin];
+    gPinLabel.hidden = NO;
+    NSBeep();
+    AppendLog([NSString stringWithFormat:@"[%@] 请在发送端输入 PIN 码：%@", NowStamp(), pin]);
+}
+
+/* 从引擎日志流里抓 PIN。日志是按 chunk 到达的(可能把一行拆成两块),
+   所以保留一个跨 chunk 的缓冲区, 匹配成功后再清空。 */
+static void ScanForPin(NSString *chunk) {
+    static NSMutableString *buf = nil;
+    static NSRegularExpression *re = nil;
+    if (!buf) buf = [NSMutableString string];
+    if (!re) {
+        /* AIRMIRROR_PIN=1234 (引擎新加的专用行) 或
+           *** CLIENT MUST NOW ENTER PIN = "1234" (UxPlay 原有行) */
+        re = [NSRegularExpression regularExpressionWithPattern:@"(?:AIRMIRROR_PIN=|MUST NOW ENTER PIN = \")([0-9]{4})"
+                                                       options:0 error:nil];
+    }
+    if (chunk.length) [buf appendString:chunk];
+    NSTextCheckingResult *m = [re firstMatchInString:buf options:0 range:NSMakeRange(0, buf.length)];
+    if (m && m.numberOfRanges > 1) {
+        NSString *pin = [buf substringWithRange:[m rangeAtIndex:1]];
+        [buf setString:@""];
+        /* 同一个 PIN 会被引擎打印两遍(专用行 + UxPlay 原文行),
+           界面上已经显示这个 PIN 时就不再重复提示、不再反复响铃 */
+        NSString *want = [NSString stringWithFormat:@"PIN 码：%@", pin];
+        if (![gPinLabel.stringValue isEqualToString:want]) ShowPin(pin);
+        return;
+    }
+    if (buf.length > 8192) [buf deleteCharactersInRange:NSMakeRange(0, buf.length - 4096)];
+}
+
+/* 系统「隔空播放接收器」开关: 引擎带 -p2p 启动时会读这个键,
+   读不到值就直接 exit(1), 所以外壳必须先探一次。 */
+static BOOL SystemAirPlayReceiverEnabled(void) {
+    NSTask *t = [[NSTask alloc] init];
+    t.launchPath = @"/usr/bin/defaults";
+    t.arguments = @[@"-currentHost", @"read", @"com.apple.controlcenter", @"AirplayReceiverEnabled"];
+    NSPipe *p = [NSPipe pipe];
+    t.standardOutput = p;
+    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    @try { [t launch]; } @catch (NSException *e) { return NO; }
+    NSData *d = [[p fileHandleForReading] readDataToEndOfFile];
+    [t waitUntilExit];
+    NSString *s = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]
+                   stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return ([s isEqualToString:@"1"] || [s isEqualToString:@"true"]);
+}
+
 static void SetStatus(NSColor *c, NSString *text) {
     gStatusDot.textColor = c;
     gStatusText.stringValue = text;
@@ -268,6 +341,8 @@ static NSString *ToggleTitle(void) { return gEngine.isRunning ? @"停止投屏�
 static void RefreshStatusItem(void) { gToggleItem.title = ToggleTitle(); }
 
 static void StartEngine(void) {
+    /* 每次(重)启动都清掉上一次的 PIN, 避免旧 PIN 一直挂在界面上误导人 */
+    if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
     NSString *bin = ResolveEnginePath();
     if (!bin) {
         SetStatus(NSColor.systemRedColor, @"未找到 UxPlay 引擎");
@@ -276,9 +351,10 @@ static void StartEngine(void) {
     }
     if (!gEngine) { gEngine = [[EngineRunner alloc] init]; gEngine.binaryPath = bin; }
     __weak typeof(gEngine) we = gEngine;
-    gEngine.onLog = ^(NSString *l) { AppendLog(l); };
+    gEngine.onLog = ^(NSString *l) { AppendLog(l); ScanForPin(l); };
     gEngine.onExit = ^(int code) {
         AppendLog([NSString stringWithFormat:@"[%@] 引擎已退出（退出码 %d）", NowStamp(), code]);
+        if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
         SetStatus(NSColor.systemGrayColor, @"服务未运行");
         gStartButton.title = @"启动投屏服务";
         RefreshStatusItem();
@@ -304,9 +380,25 @@ static void StartEngine(void) {
     opt.screenMode = (smi >= 0 && smi < (NSInteger)modes.count) ? modes[smi] : @"fill";
     opt.targetScreen = (gScreenPop.indexOfSelectedItem > 0) ? (gScreenPop.indexOfSelectedItem - 1) : -1;
     opt.srgb = (gSrgbBtn.state == NSControlStateValueOn);
-    opt.highFps = (gHighFpsBtn.state == NSControlStateValueOn);
     opt.hwDecode = (gHwDecodeBtn.state == NSControlStateValueOn);
-    opt.lowLatency = (gLowLatencyBtn.state == NSControlStateValueOn);
+    id rv = gResPop.selectedItem.representedObject;
+    opt.videoSize = ([rv isKindOfClass:[NSString class]] && [(NSString *)rv length]) ? rv : nil;
+    opt.frameRate = [gFpsPop.selectedItem.representedObject integerValue] == 30 ? 30 : 60;
+    opt.h265 = (gCodecPop.indexOfSelectedItem == 1);
+    id vv = gVsyncPop.selectedItem.representedObject;
+    opt.vsync = [vv isKindOfClass:[NSString class]] ? vv : nil;
+    opt.pin = (gPinBtn.state == NSControlStateValueOn);
+    opt.p2p = (gP2PBtn.state == NSControlStateValueOn);
+    /* 引擎带 -p2p 启动时会去读系统「隔空播放接收器」开关, 读不到就 exit(1)。
+       这里先自己探, 没开就如实告知并退回普通 Wi-Fi 投屏, 不让引擎秒退。 */
+    if (opt.p2p && !SystemAirPlayReceiverEnabled()) {
+        opt.p2p = NO;
+        gP2PBtn.state = NSControlStateValueOff;
+        gPinBtn.enabled = YES;
+        AppendLog([NSString stringWithFormat:@"[%@] AWDL 点对点暂不可用：系统「隔空播放接收器」未开启"
+                   @"（系统设置 → 通用 → 隔空播放与接力），本次改用普通 Wi-Fi 投屏", NowStamp()]);
+    }
+    if (opt.p2p) opt.pin = YES;  /* AWDL 必须带 PIN */
     BOOL ok = [gEngine startWithOptions:opt];
     if (ok) {
         gServiceShouldRun = YES;
@@ -320,6 +412,7 @@ static void StartEngine(void) {
 
 static void StopEngine(void) {
     [gEngine stop];
+    if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
     SetStatus(NSColor.systemGrayColor, @"正在停止…");
     gStartButton.title = @"启动投屏服务";
     RefreshStatusItem();
@@ -335,7 +428,7 @@ static void ShowMainWindow(void) {
 @implementation AppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     // 窗口
-    gWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,500,680)
+    gWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,520,800)
                                           styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
                                             backing:NSBackingStoreBuffered defer:NO];
     gWindow.title = @"AirMirror 投屏接收";
@@ -404,13 +497,53 @@ static void ShowMainWindow(void) {
     scrRow.spacing = 8;
     [optStack addArrangedSubview:scrRow];
 
+    /* 分辨率 / 帧率 / 编码 / 音画同步: 改完需点一次「停止/启动投屏服务」才生效 */
+    gResPop = [self popupWithTitles:@[@"自动（由发送端协商）", @"1920×1080（1080p，推荐）", @"1280×720（720p，省带宽）",
+                                      @"2560×1440（1440p）", @"3840×2160（4K，负载高）"]
+                             values:@[@"", @"1920x1080", @"1280x720", @"2560x1440", @"3840x2160"]
+                           selected:1];
+    [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"请求分辨率："], gResPop]]];
+
+    gFpsPop = [self popupWithTitles:@[@"60 帧（更跟手，默认）", @"30 帧（省资源，更稳）"]
+                             values:@[@60, @30]
+                           selected:0];
+    [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"请求帧率："], gFpsPop]]];
+
+    gCodecPop = [self popupWithTitles:@[@"H.264（兼容性最好，默认）", @"H.265 / HEVC（省带宽，需发送端支持）"]
+                               values:@[@0, @1]
+                             selected:0];
+    [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"视频编码："], gCodecPop]]];
+
+    /* -vsync 的数值按"秒"解析(0.1 = 100ms 音频偏移), 不是毫秒 */
+    gVsyncPop = [self popupWithTitles:@[@"最低延迟（关闭时钟同步，可能轻微抖动）",
+                                        @"标准同步（音频偏移 0 秒）",
+                                        @"偏稳（音频偏移 0.1 秒）",
+                                        @"最稳（音频偏移 0.2 秒）"]
+                               values:@[@"no", @"0", @"0.1", @"0.2"]
+                             selected:0];
+    [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"音画同步："], gVsyncPop]]];
+
     gSrgbBtn = [self switchBox:@"画质增强(全色域 sRGB)" on:YES];
-    gHighFpsBtn = [self switchBox:@"允许 60 帧(画面更跟手)" on:YES];
     gHwDecodeBtn = [self switchBox:@"硬件解码(VideoToolbox,延迟更低)" on:YES];
-    gLowLatencyBtn = [self switchBox:@"最低延迟(关闭时钟同步,可能轻微抖动)" on:YES];
-    for (NSButton *b in @[gSrgbBtn, gHighFpsBtn, gHwDecodeBtn, gLowLatencyBtn]) {
+    gPinBtn = [self switchBox:@"连接需要 PIN 码（-pin）" on:NO];
+    gPinBtn.target = self; gPinBtn.action = @selector(pinChanged:);
+    gP2PBtn = [self switchBox:@"AWDL 点对点直连（-p2p，自动带 PIN）" on:NO];
+    gP2PBtn.target = self; gP2PBtn.action = @selector(p2pChanged:);
+    for (NSButton *b in @[gSrgbBtn, gHwDecodeBtn, gPinBtn, gP2PBtn]) {
         [optStack addArrangedSubview:b];
     }
+
+    /* PIN 大号红字: 平时隐藏, 抓到 PIN 才显示(NSStackView 会自动折叠隐藏项) */
+    gPinLabel = [NSTextField labelWithString:@""];
+    gPinLabel.font = [NSFont monospacedSystemFontOfSize:24 weight:NSFontWeightBold];
+    gPinLabel.textColor = NSColor.systemRedColor;
+    gPinLabel.hidden = YES;
+    [optStack addArrangedSubview:gPinLabel];
+
+    NSTextField *pinTip = [NSTextField labelWithString:@"勾选 PIN / AWDL 后，发送端连接时上方会大字显示 4 位 PIN"];
+    pinTip.font = [NSFont systemFontOfSize:11];
+    pinTip.textColor = NSColor.secondaryLabelColor;
+    [optStack addArrangedSubview:pinTip];
 
     NSTextField *logLabel = [NSTextField labelWithString:@"运行日志"];
     logLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
@@ -426,7 +559,7 @@ static void ShowMainWindow(void) {
     scroll.documentView = tv;
     gLogView = tv;
     [scroll setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
-    [[scroll heightAnchor] constraintGreaterThanOrEqualToConstant:170].active = YES;
+    [[scroll heightAnchor] constraintGreaterThanOrEqualToConstant:120].active = YES;
 
     gStartButton = [[NSButton alloc] init];
     gStartButton.title = @"启动投屏服务";
@@ -504,6 +637,44 @@ static void ShowMainWindow(void) {
     }
 }
 
+- (NSTextField *)labelOf:(NSString *)text {
+    NSTextField *l = [NSTextField labelWithString:text];
+    l.font = [NSFont systemFontOfSize:12];
+    return l;
+}
+/* 下拉框: 每一项用 representedObject 携带真正要传给引擎的值 */
+- (NSPopUpButton *)popupWithTitles:(NSArray<NSString *> *)titles values:(NSArray *)values selected:(NSInteger)idx {
+    NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 300, 24) pullsDown:NO];
+    p.font = [NSFont systemFontOfSize:12];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        [p addItemWithTitle:titles[i]];
+        if (i < values.count) p.lastItem.representedObject = values[i];
+    }
+    if (idx >= 0 && idx < (NSInteger)titles.count) [p selectItemAtIndex:idx];
+    return p;
+}
+- (NSStackView *)rowOf:(NSArray<NSView *> *)views {
+    NSStackView *row = [NSStackView stackViewWithViews:views];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.spacing = 8;
+    return row;
+}
+/* AWDL 必须配 PIN: 勾上 AWDL 就自动勾上 PIN 并锁住, 取消 AWDL 再放开 */
+- (void)p2pChanged:(NSButton *)sender {
+    if (sender.state == NSControlStateValueOn) {
+        gPinBtn.state = NSControlStateValueOn;
+        gPinBtn.enabled = NO;
+    } else {
+        gPinBtn.enabled = YES;
+    }
+}
+/* 关掉 PIN 就把残留的 PIN 大字清掉 */
+- (void)pinChanged:(NSButton *)sender {
+    if (sender.state == NSControlStateValueOff) {
+        gPinLabel.stringValue = @"";
+        gPinLabel.hidden = YES;
+    }
+}
 - (NSButton *)switchBox:(NSString *)title on:(BOOL)on {
     NSButton *b = [[NSButton alloc] init];
     b.buttonType = NSButtonTypeSwitch;

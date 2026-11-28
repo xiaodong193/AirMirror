@@ -50,16 +50,32 @@ if [ ! -f "$GST_PKG" ]; then curl -fL "$GST_URL" -o "$GST_PKG"; fi
 echo "$GST_SHA  $GST_PKG" | shasum -a 256 -c -
 
 say "2/8 展开 pkg 并合并成单个 GStreamer.framework"
+# 已展开过就复用: 这一步要解 500MB+, 每次全量重来没有意义。
+if [ -f "$FW/lib/libgstreamer-1.0.dylib" ]; then
+  echo "复用已有 $FW"
+  echo "框架内容: $(ls "$FW/lib" | wc -l | tr -d ' ') 个 lib 条目, $(ls "$FW/lib/gstreamer-1.0" | wc -l | tr -d ' ') 个插件"
+else
 rm -rf "$EXP" "$CROSS/expand" "$FW"
 pkgutil --expand "$GST_PKG" "$EXP"
 mkdir -p "$CROSS/expand" "$FW"
 for p in "$EXP"/*.pkg; do
   [ -e "$p" ] || continue
   d="$CROSS/expand/$(basename "$p" .pkg)"
-  pkgutil --expand-full "$p" "$d"
+  # macOS 26+ 的 pkgutil 已无法展开嵌套的组件包(报 Could not open package for expansion),
+  # 所以直接解子包的 Payload(gzip cpio)。除 osx-framework 外的子包 install-location 都是
+  # /Library/Frameworks/GStreamer.framework/Versions/1.0, 其 payload 根目录就是框架根。
+  case "$p" in
+    */osx-framework-*) continue ;;   # 只含 Versions/ 软链脚手架, 扁平布局用不到
+  esac
+  mkdir -p "$d"
+  if ! ditto -x -z "$p/Payload" "$d" 2>/dev/null; then
+    # 老系统仍可走 pkgutil, 兼容保留
+    pkgutil --expand-full "$p" "$d" || { echo "展开失败: $p"; exit 1; }
+  fi
   ditto "$d" "$FW"
 done
 echo "框架内容: $(ls "$FW/lib" | wc -l | tr -d ' ') 个 lib 条目, $(ls "$FW/lib/gstreamer-1.0" | wc -l | tr -d ' ') 个插件"
+fi
 
 say "3/8 编译 libplist $LIBPLIST_VER($ARCH 静态库)"
 LP_TAR="$CROSS/libplist-$LIBPLIST_VER.tar.bz2"
@@ -68,10 +84,14 @@ echo "$LIBPLIST_SHA  $LP_TAR" | shasum -a 256 -c -
 rm -rf "$CROSS/libplist-$LIBPLIST_VER"
 tar -xjf "$LP_TAR" -C "$CROSS"
 cd "$CROSS/libplist-$LIBPLIST_VER"
-./autogen.sh
+# 官方发行 tarball 里已带生成好的 configure(没有 autogen.sh), 只有 git 检出才需要 autogen
+[ -x ./autogen.sh ] && ./autogen.sh
 ./configure --disable-shared --enable-static \
-  CC="clang -arch $ARCH -mmacosx-version-min=$MINOS"
-make -j"$(sysctl -n hw.ncpu)"
+  CC="clang -arch $ARCH -mmacosx-version-min=$MINOS" \
+  CXX="clang++ -arch $ARCH -mmacosx-version-min=$MINOS"
+# 只需要 src/ 下的静态库; C++ 测试程序(plist_test++)在跨架构构建时会链接失败,
+# 所以允许 make 整体失败, 但下面必须校验静态库真的生成了。
+make -j"$(sysctl -n hw.ncpu)" || true
 PLIST_A="$CROSS/libplist-$LIBPLIST_VER/src/.libs/libplist-2.0.a"
 [ -f "$PLIST_A" ] || { echo "libplist 静态库未生成"; exit 1; }
 cd "$ROOT"
@@ -106,8 +126,8 @@ includedir=$CROSS/libplist-$LIBPLIST_VER/include
 Name: libplist
 Description: libplist static
 Version: $LIBPLIST_VER
-Libs: -L$libdir -lplist-2.0
-Cflags: -I$includedir
+Libs: -L$CROSS/libplist-$LIBPLIST_VER/src/.libs -lplist-2.0
+Cflags: -I$CROSS/libplist-$LIBPLIST_VER/include
 PCEOF
 
 say "5/8 交叉编译 UxPlay 引擎($ARCH / macOS $MINOS)"

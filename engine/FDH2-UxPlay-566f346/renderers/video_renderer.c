@@ -540,6 +540,8 @@ int macos_fill_screen(void);
 int macos_fit_to_source(int src_w, int src_h);
 int macos_toggle_fullscreen(void);
 int macos_aspect_close(int src_w, int src_h);
+/* 拆管线前先把视频窗口收尾(退出全屏 + 摘掉 contentView), 见 macos_window.m 注释 */
+int macos_prepare_for_teardown(void);
 
 /* 引擎 stdout 在非 tty(后台/管道)时是全缓冲, 日志抓不到,
    所以把关键状态写到 AM_STATE_FILE 指定的文件, 便于诊断。 */
@@ -607,18 +609,21 @@ static gboolean macos_fullscreen_try(gpointer data) {
         macos_dump_state(mode, want_fit, r, macos_src_w, macos_src_h);
         macos_fullscreen_tries++;
         if (r == 1) {
-            if (macos_fullscreen_tries == 1) {
-                logger_log(logger, LOGGER_INFO, "macOS: video window entered native full screen");
-            }
-            if (macos_fullscreen_tries >= 150) return G_SOURCE_REMOVE;
-            return G_SOURCE_CONTINUE;
+            /* macos_toggle_fullscreen 已做成幂等: 只有"已经处于原生全屏"才返回 1。
+               原生全屏由系统管理, 不依赖反复设置窗口 frame, 所以确认进入后立刻
+               停掉轮询 —— 否则每次回调都会再 toggle 一次, 窗口会反复进出全屏。 */
+            logger_log(logger, LOGGER_INFO, "macOS: video window entered native full screen");
+            return G_SOURCE_REMOVE;
         }
         if (r < 0) {
             logger_log(logger, LOGGER_WARNING, "macOS: native full screen not supported, falling back to fill");
             r = macos_fill_screen();
         } else {
-            macos_fullscreen_tries++;
-            if (macos_fullscreen_tries >= 150) return G_SOURCE_REMOVE;
+            /* 已发起切换(toggleFullScreen: 是异步动画), 等下一次回调确认 */
+            if (macos_fullscreen_tries >= 150) {
+                logger_log(logger, LOGGER_WARNING, "macOS: native full screen did not enter in 30s, giving up");
+                return G_SOURCE_REMOVE;
+            }
             return G_SOURCE_CONTINUE;
         }
     }
@@ -850,6 +855,13 @@ void video_renderer_stop() {
         if (renderer->appsrc) {
             gst_app_src_end_of_stream (GST_APP_SRC(renderer->appsrc));
         }
+#ifdef __APPLE__
+        /* 拆管线会让 GStreamer 释放它的视频窗口, 而 AppKit 的显示周期可能还引用着
+           这个已释放的窗口 -> 下一次刷新读到野 contentView -> EXC_BAD_ACCESS @0x18
+           (真机崩溃报告的栈就是 NSDisplayCycleFlush -> -[NSWindow displayIfNeeded])。
+           所以先把窗口收尾: 退出原生全屏并等动画结束、摘掉 contentView、移出屏幕。 */
+        macos_prepare_for_teardown();
+#endif
         gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
         //gst_element_set_state (renderer->playbin, GST_STATE_NULL);
      }

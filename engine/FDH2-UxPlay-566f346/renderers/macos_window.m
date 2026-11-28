@@ -23,6 +23,7 @@
  * 返回值: 1 = 已设置, 0 = 暂未完成(稍后重试), -1 = 失败(放弃)
  */
 #import <Cocoa/Cocoa.h>
+#include <unistd.h>
 
 /* 找到 GStreamer 的视频窗口(当前唯一可见窗口)与其所在屏幕 */
 /* 记住上一次找到的视频窗口。
@@ -36,12 +37,46 @@ static __weak NSWindow *am_last_win = nil;
 /* 整屏是否可用: 一旦发现整屏把窗口藏了, 就降级为"只占工作区高度" */
 static int am_full_ok = 1;
 
+/* 判断某个窗口是不是 GStreamer 的视频窗口。
+   必须认准类名, 不能只看"可见窗口":
+   进入/退出原生全屏时, AppKit 会临时创建 _NSFullScreenTransitionOverlayWindow
+   (它的 contentView 是 _NSFullScreenTransitionOverlayWindowContentView)、
+   NSToolbarFullScreenWindow 等辅助窗口, 它们同样是"可见窗口"。
+   真机闪退报告(EXC_BAD_ACCESS @0x18, 崩在 AppKit 显示周期里
+   -[NSWindow _verifyDefaultButtonCell:] -> objc_msgSend(野 contentView))
+   的野指针就指向这种临时窗口的 contentView:
+   全屏过渡被反复打断 -> 临时窗口被释放 -> 显示周期仍引用它 -> 野指针。 */
+static int am_is_video_window(NSWindow *w) {
+    if (!w) return 0;
+    static Class video_cls = nil;
+    static Class glview_cls = nil;
+    static int cls_checked = 0;
+    if (!cls_checked) {
+        cls_checked = 1;
+        video_cls = NSClassFromString(@"GstOSXVideoSinkWindow");
+        glview_cls = NSClassFromString(@"GstGLView");
+    }
+    if (video_cls && [w isKindOfClass:video_cls]) return 1;
+    if (glview_cls && [w.contentView isKindOfClass:glview_cls]) return 1;
+    return 0;
+}
+
+/* 上次发起原生全屏切换的时间(秒)。
+   一次切换动画要 0.3~1 秒, 这期间 AppKit 会创建/销毁临时 overlay 窗口;
+   动画没结束就再 toggle 一次, 会把过渡反复打断, 临时窗口被提前释放,
+   而 AppKit 的显示周期还引用着它 -> EXC_BAD_ACCESS。
+   所以两次发起之间必须留够间隔。 */
+static double am_fs_last_toggle = 0;
+static const double AM_FS_TOGGLE_MIN_INTERVAL = 3.0;
+
 static int find_video_window(NSWindow **out_win, NSScreen **out_scr) {
     @try {
         NSApplication *app = [NSApplication sharedApplication];
         if (!app) return -1;
         for (NSWindow *w in [app windows]) {
             if (![w isVisible]) continue;
+            if (!am_is_video_window(w)) continue;   /* 只要 GStreamer 的视频窗口 */
+            if (am_last_win != w) am_fs_last_toggle = 0;  /* 换了新窗口 => 允许重新发起 */
             am_last_win = w;
             *out_win = w;
             *out_scr = [w screen] ?: [NSScreen mainScreen];
@@ -175,7 +210,7 @@ static int fit_to_source_on_main_thread(int src_w, int src_h) {
 }
 
 /* 把一段在主线程执行的代码跑起来, 并等待结果(带超时) */
-static int run_on_main_thread(int (^block)(void)) {
+static int run_on_main_thread_timeout(int (^block)(void), double timeout_sec) {
     if ([NSThread isMainThread]) {
         int r = -1;
         @try {
@@ -206,11 +241,15 @@ static int run_on_main_thread(int (^block)(void)) {
             pending = 0;
         }
     });
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))) != 0) {
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_sec * NSEC_PER_SEC))) != 0) {
         /* 超时: block 仍会在主线程执行, 但这里不再等它 */
         return 0;
     }
     return done ? result : 0;
+}
+
+static int run_on_main_thread(int (^block)(void)) {
+    return run_on_main_thread_timeout(block, 2.0);
 }
 
 /* 源宽高比与屏幕工作区是否接近(±18%)。
@@ -247,6 +286,12 @@ int macos_aspect_close(int src_w, int src_h) {
    并且用 respondsToSelector + @try/@catch 兜住所有异常。 */
 static int fullscreen_on_main_thread(void) {
     @autoreleasepool {
+        /* 对照开关: 设了 AM_NO_WINDOW_ADJUST=1 就完全不碰窗口。
+           (以前这个开关只在 fill 分支里判断, 全屏分支漏了,
+            导致"完全不碰窗口"的对照实验其实一直在 toggleFullScreen, 结论不可信) */
+        const char *noadj = getenv("AM_NO_WINDOW_ADJUST");
+        if (noadj && *noadj == '1') return 2;   /* 2 = 什么都不做 */
+
         NSWindow *win = nil;
         NSScreen *scr = nil;
         int r = find_video_window(&win, &scr);
@@ -256,8 +301,17 @@ static int fullscreen_on_main_thread(void) {
             if (![win respondsToSelector:@selector(toggleFullScreen:)]) {
                 return -1;
             }
+            /* 幂等: 已经处于原生全屏时直接返回 1(确认态), 绝不再 toggle。
+               否则 200ms 一次的轮询会让窗口反复进出全屏。 */
+            if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) return 1;
+            /* 上一次切换的动画还没结束 => 只等, 不再发起。
+               反复发起会把 AppKit 的全屏过渡打断, 临时 overlay 窗口被提前释放,
+               显示周期随后访问已释放的 contentView -> EXC_BAD_ACCESS。 */
+            double now = CFAbsoluteTimeGetCurrent();
+            if (now - am_fs_last_toggle < AM_FS_TOGGLE_MIN_INTERVAL) return 0;
+            am_fs_last_toggle = now;
             [win toggleFullScreen:nil];
-            return 1;
+            return 0;   /* 已发起切换, 由下一次轮询确认是否真的进入 */
         } @catch (NSException *e) {
             return -1;
         }
@@ -270,6 +324,61 @@ int macos_toggle_fullscreen(void) {
 
 int macos_fill_screen(void) {
     return run_on_main_thread(^int { return fill_screen_on_main_thread(); });
+}
+
+/* 管线销毁前先把视频窗口收拾干净(必须在主线程执行)。
+ *
+ * 为什么需要: GStreamer 的 osxvideosink 在管线拆掉时会
+ *   [gstview release] -> [win close] -> [win release]
+ * 直接把 NSWindow 释放掉。而 AppKit 的显示周期(NSDisplayCycleFlush)可能
+ * 还引用着这个已释放的窗口, 下一次刷新就会读到野的 contentView ->
+ * objc_msgSend 到 isa 被清零的对象 -> EXC_BAD_ACCESS @0x18。
+ * 真机崩溃报告就是这个栈:
+ *   NSDisplayCycleFlush -> -[NSWindow displayIfNeeded] -> -[NSView displayIfNeeded]
+ *     -> -[NSView _oldDisplayRect...] -> -[NSWindow _verifyDefaultButtonCell:]
+ *     -> objc_msgSend(野 contentView)
+ *
+ * 做法:
+ *   1. 先退出原生全屏并等动画结束(否则全屏 Space 会在窗口释放之后才收尾);
+ *   2. setContentView:nil —— 窗口之后被释放时, 不会再带着野指针;
+ *      (引用计数是平的: gstview 原本被 alloc 和 setContentView 各持一次,
+ *       这里放掉 setContentView 那一次, 之后 GStreamer 的 release 正好归零)
+ *   3. orderOut 让它离开屏幕。
+ * 返回: 1 = 已收拾, 0 = 没找到窗口, -1 = 出错 */
+int macos_prepare_for_teardown(void) {
+    /* 这里不用 run_on_main_thread: 它有"上一次没跑完就跳过"的保护,
+       而拆管线前的收尾必须一定执行, 所以自己排队并等结果。 */
+    __block int result = 0;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            @try {
+                NSWindow *win = nil;
+                NSScreen *scr = nil;
+                int r = find_video_window(&win, &scr);
+                if (r <= 0 || !win) { result = 0; }
+                else {
+                    if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) {
+                        [win toggleFullScreen:nil];
+                        for (int i = 0; i < 30; i++) {   /* 最多等 1.5 秒退完全屏 */
+                            usleep(50000);
+                            if (([win styleMask] & NSWindowStyleMaskFullScreen) == 0) break;
+                        }
+                    }
+                    [win setContentView:nil];
+                    [win orderOut:nil];
+                    result = 1;
+                }
+            } @catch (NSException *e) {
+                result = -1;
+            }
+            dispatch_semaphore_signal(sem);
+        }
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) != 0) {
+        return 0;
+    }
+    return result;
 }
 
 int macos_fit_to_source(int src_w, int src_h) {
