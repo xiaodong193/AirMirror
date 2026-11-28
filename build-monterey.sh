@@ -144,7 +144,7 @@ say "6/8 编译外壳(Objective-C: CLT 的 Swift 运行时没有 x86_64 切片)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 clang -arch $ARCH -mmacosx-version-min=$MINOS -fobjc-arc \
-  -framework Cocoa "$ROOT/main.m" -o "$APP/Contents/MacOS/AirMirror"
+  -framework Cocoa -framework CoreWLAN "$ROOT/main.m" -o "$APP/Contents/MacOS/AirMirror"
 cp "$BUILD/uxplay" "$APP/Contents/MacOS/uxplay"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 printf "APPL????" > "$APP/Contents/PkgInfo"

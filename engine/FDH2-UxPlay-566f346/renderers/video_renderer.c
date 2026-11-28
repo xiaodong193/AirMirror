@@ -524,31 +524,54 @@ void video_renderer_resume() {
 }
 
 #ifdef __APPLE__
-/* macOS: fill the screen with the GStreamer video window.
- * The implementation lives in renderers/macos_window.m (Objective-C). */
+/* macOS: 调整 GStreamer 视频窗口。
+ * 实现见 renderers/macos_window.m (Objective-C)。
+ *   AM_SCREEN_MODE=fill (默认) 画面铺满屏幕区域
+ *   AM_SCREEN_MODE=fit          按视频源分辨率 1:1 显示, 绝不放大(更清晰) */
+#include <stdlib.h>
 int macos_fill_screen(void);
+int macos_fit_to_source(int src_w, int src_h);
 static int macos_fullscreen_tries = 0;
+static int macos_src_w = 0;
+static int macos_src_h = 0;
 
+/* GStreamer 会在视频流到达后按视频分辨率自己 resize 窗口, 所以这里不能只设一次,
+   必须在一段时间内持续维持全屏 frame, 否则会被 GStreamer 改回原始大小。 */
 static gboolean macos_fullscreen_try(gpointer data) {
-    int r = macos_fill_screen();
-    if (r == 1) {
-        logger_log(logger, LOGGER_INFO, "macOS: video window filled the screen");
-        return G_SOURCE_REMOVE;
-    }
+    const char *mode = getenv("AM_SCREEN_MODE");
+    int use_fit = (mode && strcmp(mode, "fit") == 0);
+    int r = use_fit ? macos_fit_to_source(macos_src_w, macos_src_h) : macos_fill_screen();
     macos_fullscreen_tries++;
+    if (r == 1) {
+        if (macos_fullscreen_tries == 1) {
+            if (use_fit) {
+                logger_log(logger, LOGGER_INFO, "macOS: video window sized to source resolution %dx%d (1:1, no upscale)",
+                           macos_src_w, macos_src_h);
+            } else {
+                logger_log(logger, LOGGER_INFO, "macOS: video window filled the screen");
+            }
+        }
+        /* 维持约 12 秒(60 次 x 200ms), 之后交还给用户 */
+        if (macos_fullscreen_tries >= 60) {
+            return G_SOURCE_REMOVE;
+        }
+        return G_SOURCE_CONTINUE;
+    }
     if (r < 0) {
         logger_log(logger, LOGGER_WARNING, "macOS: could not resize the video window, giving up");
         return G_SOURCE_REMOVE;
     }
-    if (macos_fullscreen_tries < 30) {
+    if (macos_fullscreen_tries < 60) {
         return G_SOURCE_CONTINUE;
     }
     logger_log(logger, LOGGER_WARNING, "macOS: no video window found to fill the screen");
     return G_SOURCE_REMOVE;
 }
 
-static void macos_request_fullscreen(GstElement *pipeline) {
+static void macos_request_fullscreen(GstElement *pipeline, int src_w, int src_h) {
     macos_fullscreen_tries = 0;
+    macos_src_w = src_w;
+    macos_src_h = src_h;
     g_timeout_add(200, macos_fullscreen_try, pipeline);
 }
 #endif
@@ -1147,7 +1170,9 @@ int video_renderer_choose_codec_and_size (bool video_is_jpeg, bool video_is_h265
                gst_element_state_get_name (old_state),gst_element_state_get_name (new_state));
 #ifdef __APPLE__
     if (fullscreen) {
-        macos_request_fullscreen(renderer->pipeline);
+        int sw = video_geometry ? video_geometry->width_source : 0;
+        int sh = video_geometry ? video_geometry->height_source : 0;
+        macos_request_fullscreen(renderer->pipeline, sw, sh);
     }
 #endif
     gst_video_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);

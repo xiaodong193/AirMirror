@@ -1,6 +1,11 @@
 /*  AirMirror —— 局域网 AirPlay 屏幕镜像接收端（macOS App 外壳, Objective-C 版）
     与 Swift 版功能一致; ObjC 无 Swift 运行时依赖,可交叉编译 x86_64 (macOS 12) */
 #import <Cocoa/Cocoa.h>
+#include <CoreWLAN/CoreWLAN.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <sys/socket.h>
 
 static NSString *NowStamp(void) {
     static NSDateFormatter *f = nil;
@@ -19,10 +24,77 @@ static NSString *ResolveEnginePath(void) {
     return nil;
 }
 
+/* 网络诊断: 列出活跃接口并判断 AirPlay 发现(Bonjour 组播)是否可用。
+   关键事实: AirPlay 的媒体流走 TCP, 跨接口没问题; 但"发现"这一步靠 mDNS 组播,
+   而 macOS 的 Bonjour 在 169.254.x.x 链路本地地址上不工作 —— 两台电脑用网线
+   直接相连时双方拿到的就是链路本地地址, 于是发送端根本发现不到本机。
+   所以要让用户看清自己属于哪种情况。 */
+
+/* 用 CoreWLAN 判断某接口是否为 Wi-Fi。
+   (SCDynamicStore 在 SSH 会话里读不到 Setup 域, 不可用; CoreWLAN 可用) */
+static BOOL AMIsWifiInterface(NSString *name) {
+    return [CWInterface interfaceWithName:name] != nil;
+}
+
+static NSString *NetworkSummary(void) {
+    NSMutableArray *lines = [NSMutableArray array];
+    NSMutableArray *wiredIf = [NSMutableArray array];
+    BOOL hasLinkLocalWired = NO;
+    BOOL hasNormalWired = NO;
+
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) == 0) {
+        for (struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+            char buf[INET_ADDRSTRLEN];
+            memset(buf, 0, sizeof(buf));
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+            NSString *name = [NSString stringWithUTF8String:ifa->ifa_name] ?: @"?";
+            NSString *addr = [NSString stringWithUTF8String:buf] ?: @"?";
+            BOOL linkLocal = [addr hasPrefix:@"169.254."];
+            BOOL isWifi = AMIsWifiInterface(name);
+            BOOL isWired = (!isWifi && ([name hasPrefix:@"en"] || [name hasPrefix:@"bridge"]));
+            if (isWired) {
+                [wiredIf addObject:name];
+                if (linkLocal) hasLinkLocalWired = YES; else hasNormalWired = YES;
+            }
+            [lines addObject:[NSString stringWithFormat:@"%@ %@ %@%@",
+                name, addr, isWifi ? @"Wi-Fi" : (isWired ? @"有线" : @"其它"),
+                linkLocal ? @" (链路本地)" : @""]];
+        }
+        freeifaddrs(list);
+    }
+
+    NSMutableString *out = [NSMutableString string];
+    if (lines.count == 0) {
+        [out appendString:@"未检测到可用网络接口"];
+        return out;
+    }
+    [out appendString:[lines componentsJoinedByString:@"\n"]];
+
+    if (hasLinkLocalWired) {
+        [out appendString:@"\n\n⚠️ 有线接口使用链路本地地址(169.254.x.x)"];
+        [out appendString:@"\n这是「网线直连两台电脑」的典型状态: 该地址下 mDNS 组播不工作,"];
+        [out appendString:@"\nAirPlay 发送端会发现不到本机, 无线投屏也会受影响。"];
+        [out appendString:@"\n解决办法: ① 用交换机/路由器把两台电脑接在同一网段(推荐);"];
+        [out appendString:@"\n② 或给有线口配一个常规网段 IP(终端执行):"];
+        [out appendString:[NSString stringWithFormat:@"\n   sudo ifconfig %@ inet 10.0.0.2 netmask 255.255.255.0",
+            [wiredIf firstObject] ?: @"en1"]];
+    } else if (hasNormalWired) {
+        [out appendString:@"\n\n✅ 有线接口已就绪: 两台电脑用网线接在同一个交换机/路由器上即可投屏,"];
+        [out appendString:@"\nBonjour 会在所有接口广播, 发送端可发现本机。"];
+    } else {
+        [out appendString:@"\n\nℹ️ 未检测到有线网卡。网线连接两台电脑时, 本机需要有活动的有线接口。"];
+    }
+    return out;
+}
+
 /* 引擎参数配置(对应 UxPlay 命令行选项) */
 @interface EngineOptions : NSObject
 @property (nonatomic, copy) NSString *serverName;
-@property (nonatomic) BOOL fullscreen;  /* -fs        投屏窗口全屏 */
+@property (nonatomic) BOOL fitSource;  /* 画面按视频源分辨率 1:1 显示(更清晰, 不放大) */
 @property (nonatomic) BOOL srgb;        /* -srgb      全色域 0-255, 画面不发灰 */
 @property (nonatomic) BOOL highFps;     /* -fps 60    允许更高帧率, 更跟手 */
 @property (nonatomic) BOOL hwDecode;    /* -vd vtdec  VideoToolbox 硬件解码 */
@@ -33,7 +105,7 @@ static NSString *ResolveEnginePath(void) {
 - (instancetype)init {
     if ((self = [super init])) {
         _serverName = @"AirMirror";
-        _fullscreen = YES;
+        _fitSource = YES;
         _srgb = YES;
         _highFps = YES;
         _hwDecode = YES;
@@ -84,7 +156,8 @@ static NSString *ResolveEnginePath(void) {
     t.launchPath = self.binaryPath;
     NSMutableArray *args = [NSMutableArray arrayWithObjects:@"-p", [NSString stringWithFormat:@"%d", port], nil];
     if (opt.serverName.length) [args addObjectsFromArray:@[@"-n", opt.serverName]];
-    if (opt.fullscreen) [args addObject:@"-fs"];
+    /* 两种画面模式都需要引擎在收到视频后自动调整窗口 */
+    [args addObject:@"-fs"];
     if (opt.srgb) [args addObject:@"-srgb"];
     if (opt.highFps) [args addObjectsFromArray:@[@"-fps", @"60"]];
     if (opt.hwDecode) [args addObjectsFromArray:@[@"-vd", @"vtdec"]];
@@ -97,6 +170,8 @@ static NSString *ResolveEnginePath(void) {
     NSString *fwPlugins = [[fwLib stringByAppendingPathComponent:@"gstreamer-1.0"] stringByAppendingString:@""];
     NSString *homebrewLib = @"/opt/homebrew/lib";
     env[@"PATH"] = [NSString stringWithFormat:@"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:%@", env[@"PATH"] ?: @""];
+    /* 画面模式: fit = 按源分辨率 1:1 显示(不放大), fill = 铺满屏幕 */
+    env[@"AM_SCREEN_MODE"] = opt.fitSource ? @"fit" : @"fill";
     env[@"GST_PLUGIN_SCANNER"] = fwScanner;
     env[@"GST_PLUGIN_SYSTEM_PATH"] = [[fwLib stringByAppendingPathComponent:@"gstreamer-1.0"] stringByAppendingString:@""];
     // 包内只读 registry 副本拷到临时目录(GStreamer 会重建校验),禁 fork 避免冷启动卡死
@@ -154,7 +229,8 @@ static EngineRunner *gEngine = nil;
 static NSTextField *gStatusDot, *gStatusText, *gNameField;
 static NSTextView *gLogView;
 static NSButton *gStartButton;
-static NSButton *gFullscreenBtn, *gSrgbBtn, *gHighFpsBtn, *gHwDecodeBtn, *gLowLatencyBtn;
+static NSPopUpButton *gScreenModePop;
+static NSButton *gSrgbBtn, *gHighFpsBtn, *gHwDecodeBtn, *gLowLatencyBtn;
 static NSStatusItem *gStatusItem;
 static NSMenu *gStatusMenu;
 static NSMenuItem *gToggleItem;
@@ -198,7 +274,7 @@ static void StartEngine(void) {
     NSString *name = [gNameField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     EngineOptions *opt = [[EngineOptions alloc] init];
     opt.serverName = name;
-    opt.fullscreen = (gFullscreenBtn.state == NSControlStateValueOn);
+    opt.fitSource = (gScreenModePop.indexOfSelectedItem == 0);
     opt.srgb = (gSrgbBtn.state == NSControlStateValueOn);
     opt.highFps = (gHighFpsBtn.state == NSControlStateValueOn);
     opt.hwDecode = (gHwDecodeBtn.state == NSControlStateValueOn);
@@ -270,12 +346,23 @@ static void ShowMainWindow(void) {
     optStack.orientation = NSUserInterfaceLayoutOrientationVertical;
     optStack.alignment = NSLayoutAttributeLeading;
     optStack.spacing = 3;
-    gFullscreenBtn = [self switchBox:@"投屏窗口全屏" on:YES];
+    /* 画面适配: 按原分辨率(不放大, 最清晰) / 铺满屏幕(画面更大) */
+    NSTextField *modeLabel = [NSTextField labelWithString:@"画面适配："];
+    modeLabel.font = [NSFont systemFontOfSize:12];
+    gScreenModePop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 250, 24) pullsDown:NO];
+    [gScreenModePop addItemWithTitle:@"按原分辨率显示（更清晰）"];
+    [gScreenModePop addItemWithTitle:@"铺满屏幕（画面更大）"];
+    gScreenModePop.font = [NSFont systemFontOfSize:12];
+    NSStackView *modeRow = [NSStackView stackViewWithViews:@[modeLabel, gScreenModePop]];
+    modeRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    modeRow.spacing = 8;
+    [optStack addArrangedSubview:modeRow];
+
     gSrgbBtn = [self switchBox:@"画质增强(全色域 sRGB)" on:YES];
     gHighFpsBtn = [self switchBox:@"允许 60 帧(画面更跟手)" on:YES];
     gHwDecodeBtn = [self switchBox:@"硬件解码(VideoToolbox,延迟更低)" on:YES];
     gLowLatencyBtn = [self switchBox:@"最低延迟(关闭时钟同步,可能轻微抖动)" on:NO];
-    for (NSButton *b in @[gFullscreenBtn, gSrgbBtn, gHighFpsBtn, gHwDecodeBtn, gLowLatencyBtn]) {
+    for (NSButton *b in @[gSrgbBtn, gHighFpsBtn, gHwDecodeBtn, gLowLatencyBtn]) {
         [optStack addArrangedSubview:b];
     }
 
@@ -319,6 +406,7 @@ static void ShowMainWindow(void) {
     AppendLog(@"[--:--:--] 提示：首次投屏时 macOS 可能弹出防火墙询问，请选择「允许」。");
     AppendLog(@"[--:--:--] 投屏画面将以独立窗口显示，断开后可关闭该窗口。");
     AppendLog(@"[--:--:--] 上方开关改完后，点一次「停止/启动投屏服务」生效。");
+    AppendLog([NSString stringWithFormat:@"[%@] 网络: %@", NowStamp(), NetworkSummary()]);
 
     // 菜单栏
     gStatusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
@@ -331,8 +419,13 @@ static void ShowMainWindow(void) {
     gToggleItem.target = self;
     [menu addItem:gToggleItem];
     [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"关于 AirMirror…" action:@selector(showAbout) keyEquivalent:@""];
+    about.target = self;
+    [menu addItem:about];
     [menu addItem:[[NSMenuItem alloc] initWithTitle:@"退出 AirMirror" action:@selector(terminate:) keyEquivalent:@"q"]];
     gStatusItem.menu = menu;
+
+    [self setupMainMenu];
 
     [gWindow makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -355,6 +448,82 @@ static void ShowMainWindow(void) {
     b.font = [NSFont systemFontOfSize:12];
     return b;
 }
+/* 读取随包引擎的版本串(uxplay -v 会立即打印版本并退出) */
+- (NSString *)engineVersionText {
+    NSString *bin = ResolveEnginePath();
+    if (!bin) return @"未找到";
+    NSTask *t = [[NSTask alloc] init];
+    t.launchPath = bin;
+    t.arguments = @[@"-v"];
+    NSPipe *p = [NSPipe pipe];
+    t.standardOutput = p;
+    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    @try { [t launch]; } @catch (NSException *e) { return @"未找到"; }
+    NSData *d = [[p fileHandleForReading] readDataToEndOfFile];
+    [t waitUntilExit];
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return s.length ? s : @"未知";
+}
+
+- (void)showAbout {
+    NSBundle *b = [NSBundle mainBundle];
+    NSString *ver = [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"—";
+    NSString *build = [b objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"—";
+    NSString *engine = [self engineVersionText];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"AirMirror 投屏接收";
+    alert.informativeText = [NSString stringWithFormat:
+        @"版本 %@ (build %@)\n"
+        @"投屏引擎 %@\n"
+        @"支持系统 macOS 12.0 及以上 · Intel (x86_64)\n"
+        @"接收协议 AirPlay 屏幕镜像 (AirPlay Mirroring)\n"
+        @"服务端口 每次启动随机取 40000–60000\n\n"
+        @"许可证 GPLv3\n"
+        @"源码与下载 https://github.com/xiaodong193/AirMirror\n\n"
+        @"—— 网络 ——\n%@",
+        ver, build, engine, NetworkSummary()];
+    NSImage *icon = [NSImage imageNamed:NSImageNameApplicationIcon];
+    if (icon) alert.icon = icon;
+    [alert addButtonWithTitle:@"好"];
+    [alert runModal];
+}
+
+/* 让应用菜单里的「关于」也打开同一个对话框 */
+- (void)setupMainMenu {
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    NSMenu *appMenu = [[NSMenu alloc] init];
+    NSMenuItem *aboutItem = [[NSMenuItem alloc] initWithTitle:@"关于 AirMirror…" action:@selector(showAbout) keyEquivalent:@""];
+    aboutItem.target = self;
+    [appMenu addItem:aboutItem];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"隐藏 AirMirror" action:@selector(hide:) keyEquivalent:@"h"];
+    hideItem.target = NSApp;
+    [appMenu addItem:hideItem];
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 AirMirror" action:@selector(terminate:) keyEquivalent:@"q"];
+    quitItem.target = NSApp;
+    [appMenu addItem:quitItem];
+    [appItem setSubmenu:appMenu];
+    [mainMenu addItem:appItem];
+
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"编辑"];
+    [editMenu addItemWithTitle:@"撤销" action:@selector(undo:) keyEquivalent:@"z"];
+    [editMenu addItemWithTitle:@"重做" action:@selector(redo:) keyEquivalent:@"Z"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"剪切" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"拷贝" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [editItem setSubmenu:editMenu];
+    [mainMenu addItem:editItem];
+
+    [NSApp setMainMenu:mainMenu];
+}
+- (void)standardAboutPanel:(id)sender { [self showAbout]; }
+
 - (void)toggleEngine { gEngine.isRunning ? StopEngine() : StartEngine(); }
 - (void)showMain { ShowMainWindow(); }
 @end
