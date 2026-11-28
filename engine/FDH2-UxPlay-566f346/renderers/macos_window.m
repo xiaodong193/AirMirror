@@ -24,6 +24,25 @@
  */
 #import <Cocoa/Cocoa.h>
 #include <unistd.h>
+#include <stdarg.h>
+#include <time.h>
+
+/* 窗口操作日志(追加写), 便于在真机上核对全屏/收尾的实际时序 */
+static void am_log(const char *fmt, ...) {
+    FILE *f = fopen("/tmp/airmirror-window.log", "a");
+    if (!f) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tmv;
+    localtime_r(&ts.tv_sec, &tmv);
+    fprintf(f, "[%02d:%02d:%02d.%03ld] ", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ts.tv_nsec / 1000000);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
 
 /* 找到 GStreamer 的视频窗口(当前唯一可见窗口)与其所在屏幕 */
 /* 记住上一次找到的视频窗口。
@@ -295,6 +314,7 @@ static int fullscreen_on_main_thread(void) {
         NSWindow *win = nil;
         NSScreen *scr = nil;
         int r = find_video_window(&win, &scr);
+        am_log("fullscreen: find_video_window r=%d", r);
         if (r <= 0) return r;
         if (!win) return 0;
         @try {
@@ -303,13 +323,17 @@ static int fullscreen_on_main_thread(void) {
             }
             /* 幂等: 已经处于原生全屏时直接返回 1(确认态), 绝不再 toggle。
                否则 200ms 一次的轮询会让窗口反复进出全屏。 */
-            if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) return 1;
+            if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) {
+                am_log("fullscreen: confirmed fullscreen");
+                return 1;
+            }
             /* 上一次切换的动画还没结束 => 只等, 不再发起。
                反复发起会把 AppKit 的全屏过渡打断, 临时 overlay 窗口被提前释放,
                显示周期随后访问已释放的 contentView -> EXC_BAD_ACCESS。 */
             double now = CFAbsoluteTimeGetCurrent();
             if (now - am_fs_last_toggle < AM_FS_TOGGLE_MIN_INTERVAL) return 0;
             am_fs_last_toggle = now;
+            am_log("fullscreen: issuing toggleFullScreen");
             [win toggleFullScreen:nil];
             return 0;   /* 已发起切换, 由下一次轮询确认是否真的进入 */
         } @catch (NSException *e) {
@@ -358,6 +382,10 @@ int macos_prepare_for_teardown(void) {
                 int r = find_video_window(&win, &scr);
                 if (r <= 0 || !win) { result = 0; }
                 else {
+                    /* v1.3.1: contentView 的摘除与窗口的"墓碑化"已移入 GStreamer 插件
+                       (libgstosxvideo.dylib 的 destroy 方法, 见源码 osxvideo-patched/)。
+                       这里不能再 setContentView:nil —— 插件的 destroy 还会 release gstview,
+                       我们先摘会让它对已释放对象再 release 一次, 反而制造野指针。 */
                     if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) {
                         [win toggleFullScreen:nil];
                         for (int i = 0; i < 30; i++) {   /* 最多等 1.5 秒退完全屏 */
@@ -365,10 +393,10 @@ int macos_prepare_for_teardown(void) {
                             if (([win styleMask] & NSWindowStyleMaskFullScreen) == 0) break;
                         }
                     }
-                    [win setContentView:nil];
                     [win orderOut:nil];
                     result = 1;
                 }
+                am_log("prepare_for_teardown: r=%d result=%d", r, result);
             } @catch (NSException *e) {
                 result = -1;
             }

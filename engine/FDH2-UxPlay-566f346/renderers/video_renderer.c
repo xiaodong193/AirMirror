@@ -906,6 +906,11 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
             if (!hls_video) {
                 gst_app_src_end_of_stream (GST_APP_SRC(renderer->appsrc));
             }
+#ifdef __APPLE__
+            /* 第二条拆解路径也要先收尾窗口(与 video_renderer_stop 相同的理由,
+               uxplay.cpp 有直接调 destroy 而不经过 stop 的分支) */
+            macos_prepare_for_teardown();
+#endif
             ret = gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
             logger_log(logger, LOGGER_DEBUG, "pipeline_state_change_return: %s",
                        gst_element_state_change_return_get_name(ret));

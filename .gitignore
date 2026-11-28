@@ -15,3 +15,6 @@ engine/build-x64/
 
 # GStreamer 上游源码包(仅用于对比调试, 不入库)
 *.tar.xz
+
+# 中转目录(大文件, 不入库; 走 Releases)
+transfer-staging/
