@@ -25,12 +25,20 @@
 #import <Cocoa/Cocoa.h>
 
 /* 找到 GStreamer 的视频窗口(当前唯一可见窗口)与其所在屏幕 */
+/* 记住上一次找到的视频窗口。
+   整屏设置有可能让 GStreamer 把窗口隐藏(不在可见窗口列表里),
+   但对象还在, 可以用缓存的句柄把它改回工作区大小并重新显示。 */
+static NSWindow *am_last_win = nil;
+/* 整屏是否可用: 一旦发现整屏把窗口藏了, 就降级为"只占工作区高度" */
+static int am_full_ok = 1;
+
 static int find_video_window(NSWindow **out_win, NSScreen **out_scr) {
     @try {
         NSApplication *app = [NSApplication sharedApplication];
         if (!app) return -1;
         for (NSWindow *w in [app windows]) {
             if (![w isVisible]) continue;
+            am_last_win = w;
             *out_win = w;
             *out_scr = [w screen] ?: [NSScreen mainScreen];
             return 1;
@@ -38,7 +46,28 @@ static int find_video_window(NSWindow **out_win, NSScreen **out_scr) {
     } @catch (NSException *e) {
         return -1;
     }
+    if (am_last_win) {
+        /* 上次可见、现在不见了 => 整屏把它藏了 => 降级 */
+        am_full_ok = 0;
+        *out_win = am_last_win;
+        *out_scr = [am_last_win screen] ?: [NSScreen mainScreen];
+        return 2;
+    }
     return 0;
+}
+
+/* 目标屏: AM_TARGET_SCREEN 为屏幕序号(0=主屏, 1=第二块...); 缺省或 -1 = 窗口所在屏 */
+static NSScreen *am_target_screen(NSWindow *win) {
+    const char *v = getenv("AM_TARGET_SCREEN");
+    int idx = v ? atoi(v) : -1;
+    if (idx >= 0) {
+        NSArray *screens = [NSScreen screens];
+        if (idx < (int)[screens count]) {
+            NSScreen *s = [screens objectAtIndex:idx];
+            if (s) return s;
+        }
+    }
+    return [win screen] ?: [NSScreen mainScreen];
 }
 
 /* 必须在 Cocoa 主线程调用 */
@@ -50,14 +79,42 @@ static int fill_screen_on_main_thread(void) {
         if (r <= 0) return r;
         if (!win || !scr) return 0;
 
+        /* 窗口已经是 macOS 原生全屏时不要动它, 否则会被拽出全屏。
+           注意: GstOSXVideoSinkWindow 并未实现 isFullScreen,
+           直接调用会抛 unrecognized selector, 必须在 @try 内并先 respondsToSelector。 */
+        /* 用 NSWindow 标准 API 判断原生全屏。
+           (不能用 -isFullScreen: GstOSXVideoSinkWindow 没实现它,
+            调用会抛 unrecognized selector -> 逃出 ObjC 边界 -> std::terminate -> 进程 abort) */
+        if ([win styleMask] & NSWindowStyleMaskFullScreen) return 1;
+
+        scr = am_target_screen(win);
+        if (!scr) return 0;
+
         NSRect full = [scr frame];
         NSRect vis = [scr visibleFrame];
         if (NSIsEmptyRect(full) || NSIsEmptyRect(vis)) return -1;
 
-        /* 高度取工作区高度(超过就会让 GStreamer 隐藏窗口), 顶部上移到屏幕顶 */
-        NSRect target = NSMakeRect(0.0, 0.0, full.size.width, vis.size.height);
+        /* 铺满目标屏的整个区域。
+           - 扩展屏: visibleFrame 就是整块屏(菜单栏与 Dock 只在主屏), 所以可以铺满整屏;
+           - 主屏: 高度不能超过工作区(超过 GStreamer 会把窗口隐藏), 所以用工作区高度,
+             并把顶边贴到屏幕顶端(盖住菜单栏), 底部留出 Dock 位置。
+           坐标系: NSScreen/NSWindow 是左下角原点, 屏幕顶边 y = full.size.height。 */
+        /* 目标: 占满整块屏幕(用户要的"全屏"), 高度=屏幕高, 顶边贴屏幕顶。
+           若上一轮发现整屏把窗口藏了(am_full_ok=0), 则退回到工作区高度。
+           坐标系: 左下角原点, 屏幕顶边 y = full.size.height。 */
+        CGFloat h = am_full_ok ? full.size.height : vis.size.height;
+        NSRect target = NSMakeRect(full.origin.x, full.origin.y + (full.size.height - h),
+                                    full.size.width, h);
         @try {
             [win setFrame:target display:NO];
+            if (![win isVisible]) {
+                /* 被 GStreamer 隐藏了(整屏超出工作区时可能发生) -> 退回工作区高度并重新显示 */
+                am_full_ok = 0;
+                NSRect safe = NSMakeRect(full.origin.x, full.origin.y + (full.size.height - vis.size.height),
+                                         full.size.width, vis.size.height);
+                [win setFrame:safe display:NO];
+                [win orderFront:nil];
+            }
         } @catch (NSException *e) {
             return -1;
         }
@@ -74,6 +131,10 @@ static int fit_to_source_on_main_thread(int src_w, int src_h) {
         int r = find_video_window(&win, &scr);
         if (r <= 0) return r;
         if (!win || !scr) return 0;
+
+        scr = am_target_screen(win);
+        if (!scr) return 0;
+        if ([win styleMask] & NSWindowStyleMaskFullScreen) return 1;
 
         NSRect vis = [scr visibleFrame];
         if (NSIsEmptyRect(vis)) return -1;
@@ -110,22 +171,68 @@ static int fit_to_source_on_main_thread(int src_w, int src_h) {
 /* 把一段在主线程执行的代码跑起来, 并等待结果(带超时) */
 static int run_on_main_thread(int (^block)(void)) {
     if ([NSThread isMainThread]) {
-        return block();
+        int r = -1;
+        @try {
+            r = block();
+        } @catch (NSException *e) {
+            r = -1;
+        }
+        return r;
     }
+    /* 主线程忙时不要反复排队: 上一次还没执行完就跳过本次,
+       否则每 200ms 排一个 block, 主线程执行不过来会堆积,
+       窗口被反复 resize 会把 GStreamer 拖崩(真机实测过)。 */
+    static int pending = 0;
+    if (pending) return 0;
+    pending = 1;
     __block int result = 0;
     __block BOOL done = NO;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            result = block();
+            @try {
+                result = block();
+            } @catch (NSException *e) {
+                result = -1;
+            }
             done = YES;
             dispatch_semaphore_signal(sem);
+            pending = 0;
         }
     });
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) != 0) {
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))) != 0) {
+        /* 超时: block 仍会在主线程执行, 但这里不再等它 */
         return 0;
     }
     return done ? result : 0;
+}
+
+/* 源宽高比与屏幕工作区是否接近(±18%)。
+   接近时 1:1 显示基本等于铺满屏幕, 且不会有拉伸感; 差异大(如竖屏投横屏)时
+   改用铺满+保持比例, 否则要么留大片黑边、要么严重变形。 */
+static int aspect_close_on_main_thread(int src_w, int src_h) {
+    if (src_w <= 0 || src_h <= 0) return 0;
+    NSScreen *scr = nil;
+    @try {
+        scr = [NSScreen mainScreen];
+    } @catch (NSException *e) {
+        return 0;
+    }
+    if (!scr) return 0;
+    NSRect vis = [scr visibleFrame];
+    CGFloat scale = [scr backingScaleFactor];
+    if (scale <= 0) scale = 1.0;
+    double sw = (double)(vis.size.width * scale);
+    double sh = (double)(vis.size.height * scale);
+    if (sw <= 0 || sh <= 0) return 0;
+    double sa = sw / sh;
+    double va = (double)src_w / (double)src_h;
+    if (sa < va) { double t = sa; sa = va; va = t; }
+    return ((sa - va) / sa) < 0.18;
+}
+
+int macos_aspect_close(int src_w, int src_h) {
+    return run_on_main_thread(^int { return aspect_close_on_main_thread(src_w, src_h); });
 }
 
 int macos_fill_screen(void) {

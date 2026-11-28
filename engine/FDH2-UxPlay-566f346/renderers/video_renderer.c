@@ -378,7 +378,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
             if (jpeg_pipeline) {
                 g_string_append(launch, "jpegdec ");
             } else {
-                g_string_append(launch, "queue ! ");
+                g_string_append(launch, "queue max-size-buffers=3 max-size-time=200000000 max-size-bytes=4000000 leaky=downstream ! ");
                 g_string_append(launch, parser);
                 g_string_append(launch, " ! ");
                 if (!rtp) {
@@ -529,30 +529,86 @@ void video_renderer_resume() {
  *   AM_SCREEN_MODE=fill (默认) 画面铺满屏幕区域
  *   AM_SCREEN_MODE=fit          按视频源分辨率 1:1 显示, 绝不放大(更清晰) */
 #include <stdlib.h>
+#include <stdio.h>
 int macos_fill_screen(void);
 int macos_fit_to_source(int src_w, int src_h);
+int macos_aspect_close(int src_w, int src_h);
+
+/* 引擎 stdout 在非 tty(后台/管道)时是全缓冲, 日志抓不到,
+   所以把关键状态写到 AM_STATE_FILE 指定的文件, 便于诊断。 */
+static void macos_dump_state(const char *mode, int want_fit, int result, int src_w, int src_h) {
+    const char *path = getenv("AM_STATE_FILE");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "mode=%s want_fit=%d src=%dx%d result=%d\n",
+            mode ? mode : "(none)", want_fit, src_w, src_h, result);
+    fclose(f);
+}
+
+/* 找到管线里的视频 sink */
+static GstElement *macos_find_video_sink(GstElement *pipeline) {
+    if (!pipeline) return NULL;
+    GstElement *sink = NULL;
+    GstIterator *it = gst_bin_iterate_recurse(GST_BIN(pipeline));
+    if (!it) return NULL;
+    GValue item = G_VALUE_INIT;
+    while (gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
+        GstElement *e = GST_ELEMENT(g_value_get_object(&item));
+        if (GST_IS_VIDEO_OVERLAY(e)) { sink = e; g_value_unset(&item); break; }
+        g_value_reset(&item);
+    }
+    gst_iterator_free(it);
+    return sink;
+}
 static int macos_fullscreen_tries = 0;
 static int macos_src_w = 0;
 static int macos_src_h = 0;
 
 /* GStreamer 会在视频流到达后按视频分辨率自己 resize 窗口, 所以这里不能只设一次,
    必须在一段时间内持续维持全屏 frame, 否则会被 GStreamer 改回原始大小。 */
+static GstElement *macos_video_sink = NULL;
+
 static gboolean macos_fullscreen_try(gpointer data) {
     const char *mode = getenv("AM_SCREEN_MODE");
-    int use_fit = (mode && strcmp(mode, "fit") == 0);
-    int r = use_fit ? macos_fit_to_source(macos_src_w, macos_src_h) : macos_fill_screen();
+    int want_fit = 0;
+    int want_stretch = 0;
+    if (mode) {
+        if (strcmp(mode, "fit") == 0) want_fit = 1;
+        else if (strcmp(mode, "stretch") == 0) want_stretch = 1;
+        else if (strcmp(mode, "auto") == 0) {
+            /* auto = 铺满并保持比例(用户要的"占满全部屏幕");
+               需要绝对锐利时在界面里显式选"按原分辨率" */
+            want_fit = 0;
+        }
+    }
+    /* stretch: 关闭 sink 的宽高比保持, 让画面拉伸铺满窗口(无黑边, 但会变形)。
+       sink 只在请求时查找并缓存, 不在定时回调里遍历 pipeline(避免跨线程碰 GStreamer 对象)。 */
+    GstElement *sink = macos_video_sink;
+    if (sink) {
+        g_object_set(G_OBJECT(sink), "force-aspect-ratio", want_stretch ? FALSE : TRUE, NULL);
+    }
+    int r = want_fit ? macos_fit_to_source(macos_src_w, macos_src_h) : macos_fill_screen();
+    if (want_fit && r != 1) {
+        /* fit 失败(没有源尺寸/找不到窗口)时必须回退到铺满, 不能什么都不做 */
+        logger_log(logger, LOGGER_WARNING,
+                   "macOS: fit mode failed (source=%dx%d, r=%d), falling back to fill",
+                   macos_src_w, macos_src_h, r);
+        r = macos_fill_screen();
+    }
+    macos_dump_state(mode, want_fit, r, macos_src_w, macos_src_h);
     macos_fullscreen_tries++;
     if (r == 1) {
         if (macos_fullscreen_tries == 1) {
-            if (use_fit) {
+            if (want_fit) {
                 logger_log(logger, LOGGER_INFO, "macOS: video window sized to source resolution %dx%d (1:1, no upscale)",
                            macos_src_w, macos_src_h);
             } else {
                 logger_log(logger, LOGGER_INFO, "macOS: video window filled the screen");
             }
         }
-        /* 维持约 12 秒(60 次 x 200ms), 之后交还给用户 */
-        if (macos_fullscreen_tries >= 60) {
+        /* 维持约 30 秒(150 次 x 200ms), 之后交还给用户 */
+        if (macos_fullscreen_tries >= 150) {
             return G_SOURCE_REMOVE;
         }
         return G_SOURCE_CONTINUE;
@@ -561,7 +617,7 @@ static gboolean macos_fullscreen_try(gpointer data) {
         logger_log(logger, LOGGER_WARNING, "macOS: could not resize the video window, giving up");
         return G_SOURCE_REMOVE;
     }
-    if (macos_fullscreen_tries < 60) {
+    if (macos_fullscreen_tries < 150) {
         return G_SOURCE_CONTINUE;
     }
     logger_log(logger, LOGGER_WARNING, "macOS: no video window found to fill the screen");
@@ -570,6 +626,7 @@ static gboolean macos_fullscreen_try(gpointer data) {
 
 static void macos_request_fullscreen(GstElement *pipeline, int src_w, int src_h) {
     macos_fullscreen_tries = 0;
+    if (!macos_video_sink) macos_video_sink = macos_find_video_sink(pipeline);
     macos_src_w = src_w;
     macos_src_h = src_h;
     g_timeout_add(200, macos_fullscreen_try, pipeline);

@@ -258,3 +258,58 @@ AirPlay 分两步:
 - macOS 的 CFDictionaryGetValue 只有 2 个参数(没有 out 参数), CFStringFind 的第 3 参是 CFRange
   而不是比较标志 —— 这两个都踩过;
 - 最终改用 CoreWLAN: [CWInterface interfaceWithName:name] != nil 判定 Wi-Fi, 准确可靠。
+
+## 13. 修复真机崩溃: GstOSXVideoSinkWindow 不实现 isFullScreen
+
+真机(Monterey 12.7.6)连续崩溃 6 次, 崩溃报告在
+~/Library/Logs/DiagnosticReports/uxplay-*.ips, 每次都是启动后 58~61 秒:
+
+~~~
+主线程: _objc_terminate -> std::terminate -> abort (SIGABRT)
+调用链: _dispatch_main_queue_callback  <- 我们 dispatch 到主线程的 block
+~~~
+
+两个原因叠加:
+
+1. **`[win isFullScreen]` 这个方法 GstOSXVideoSinkWindow 根本没实现**,
+   调用即抛 unrecognized selector, 而它不在 @try 内 -> 异常穿过 ObjC 边界
+   -> C++ std::terminate -> 进程 abort。
+   (编译器其实一直在警告 "instance method '-isFullScreen' not found", 当时没重视)
+   改用 NSWindow 标准 API `styleMask & NSWindowStyleMaskFullScreen`。
+2. **run_on_main_thread 超时后不撤销已排队的 block**:
+   每 200ms 排一个到主线程, 主线程执行不过来就堆积, 窗口被反复 resize 压垮 GStreamer。
+   加 pending 标志(上一次没执行完就跳过本次), 超时 3s -> 2s。
+
+另外把 sink 的查找从定时回调里移出去(只在请求时找一次并缓存),
+避免在 GLib 线程遍历 GStreamer 对象。
+
+修完真机验证: 连续存活 180 秒以上不再崩溃(此前必在 60 秒内崩)。
+
+## 14. 降低延迟: 管线里的 queue 是主要来源
+
+UxPlay 的视频管线里有一个 `queue`, GStreamer 默认参数允许它攒
+**200 帧 / 1 秒 / 10MB** —— 这就是延迟的大头。改成:
+
+~~~
+queue max-size-buffers=3 max-size-time=200000000 max-size-bytes=4000000 leaky=downstream
+~~~
+
+`leaky=downstream` = 满了丢掉最旧的帧, 延迟恒定(实时性优先, 宁可掉帧也不排队),
+这是直播/投屏的标准做法。
+
+同时把外壳的「最低延迟」开关默认改为开(传 -vsync no 关闭显示时钟同步)。
+注意: EngineOptions 的默认值会被 UI 复选框覆盖, 两处都要改。
+
+## 15. 全屏: 整屏优先 + 自动降级
+
+用户要的「全屏」= 投屏窗口占满全部屏幕(含菜单栏与 Dock 区)。
+之前只铺到工作区高度(底部留 Dock), 看着就是"窗口"。
+
+现在的策略:
+1. 先按整屏设置(frame = 屏幕全尺寸);
+2. 如果窗口因此被系统隐藏(下一轮在可见窗口列表里找不到它),
+   用缓存的窗口句柄把它改回工作区大小并 orderFront 重新显示;
+3. 之后一直维持工作区大小(不再折腾)。
+
+另外新增「投屏屏幕」下拉(AM_TARGET_SCREEN): 跟随窗口所在屏 / 指定第几块屏,
+扩展屏场景下可以明确指定铺满哪块屏。

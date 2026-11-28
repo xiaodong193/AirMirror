@@ -94,7 +94,8 @@ static NSString *NetworkSummary(void) {
 /* 引擎参数配置(对应 UxPlay 命令行选项) */
 @interface EngineOptions : NSObject
 @property (nonatomic, copy) NSString *serverName;
-@property (nonatomic) BOOL fitSource;  /* 画面按视频源分辨率 1:1 显示(更清晰, 不放大) */
+@property (nonatomic, copy) NSString *screenMode;  /* fill=铺满整屏 fit=1:1原分辨率 stretch=拉伸铺满 auto=自动 */
+@property (nonatomic) NSInteger targetScreen;  /* 投到哪块屏: -1=跟随窗口, 0=主屏, 1=第二块... */
 @property (nonatomic) BOOL srgb;        /* -srgb      全色域 0-255, 画面不发灰 */
 @property (nonatomic) BOOL highFps;     /* -fps 60    允许更高帧率, 更跟手 */
 @property (nonatomic) BOOL hwDecode;    /* -vd vtdec  VideoToolbox 硬件解码 */
@@ -105,11 +106,12 @@ static NSString *NetworkSummary(void) {
 - (instancetype)init {
     if ((self = [super init])) {
         _serverName = @"AirMirror";
-        _fitSource = YES;
+        _screenMode = @"fill";
+        _targetScreen = -1;
         _srgb = YES;
         _highFps = YES;
         _hwDecode = YES;
-        _lowLatency = NO;
+        _lowLatency = YES;  /* 默认开: 投屏要跟手; 画面偶尔轻微抖动可关掉 */
     }
     return self;
 }
@@ -171,7 +173,9 @@ static NSString *NetworkSummary(void) {
     NSString *homebrewLib = @"/opt/homebrew/lib";
     env[@"PATH"] = [NSString stringWithFormat:@"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:%@", env[@"PATH"] ?: @""];
     /* 画面模式: fit = 按源分辨率 1:1 显示(不放大), fill = 铺满屏幕 */
-    env[@"AM_SCREEN_MODE"] = opt.fitSource ? @"fit" : @"fill";
+    env[@"AM_SCREEN_MODE"] = opt.screenMode.length ? opt.screenMode : @"fill";
+    env[@"AM_STATE_FILE"] = @"/tmp/airmirror-screen-state.txt";
+    env[@"AM_TARGET_SCREEN"] = [NSString stringWithFormat:@"%ld", (long)opt.targetScreen];
     env[@"GST_PLUGIN_SCANNER"] = fwScanner;
     env[@"GST_PLUGIN_SYSTEM_PATH"] = [[fwLib stringByAppendingPathComponent:@"gstreamer-1.0"] stringByAppendingString:@""];
     // 包内只读 registry 副本拷到临时目录(GStreamer 会重建校验),禁 fork 避免冷启动卡死
@@ -229,7 +233,7 @@ static EngineRunner *gEngine = nil;
 static NSTextField *gStatusDot, *gStatusText, *gNameField;
 static NSTextView *gLogView;
 static NSButton *gStartButton;
-static NSPopUpButton *gScreenModePop;
+static NSPopUpButton *gScreenModePop, *gScreenPop;
 static NSButton *gSrgbBtn, *gHighFpsBtn, *gHwDecodeBtn, *gLowLatencyBtn;
 static NSStatusItem *gStatusItem;
 static NSMenu *gStatusMenu;
@@ -274,7 +278,10 @@ static void StartEngine(void) {
     NSString *name = [gNameField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     EngineOptions *opt = [[EngineOptions alloc] init];
     opt.serverName = name;
-    opt.fitSource = (gScreenModePop.indexOfSelectedItem == 0);
+    NSArray *modes = @[@"fill", @"fit", @"stretch"];
+    NSInteger smi = gScreenModePop.indexOfSelectedItem;
+    opt.screenMode = (smi >= 0 && smi < (NSInteger)modes.count) ? modes[smi] : @"fill";
+    opt.targetScreen = (gScreenPop.indexOfSelectedItem > 0) ? (gScreenPop.indexOfSelectedItem - 1) : -1;
     opt.srgb = (gSrgbBtn.state == NSControlStateValueOn);
     opt.highFps = (gHighFpsBtn.state == NSControlStateValueOn);
     opt.hwDecode = (gHwDecodeBtn.state == NSControlStateValueOn);
@@ -350,18 +357,30 @@ static void ShowMainWindow(void) {
     NSTextField *modeLabel = [NSTextField labelWithString:@"画面适配："];
     modeLabel.font = [NSFont systemFontOfSize:12];
     gScreenModePop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 250, 24) pullsDown:NO];
-    [gScreenModePop addItemWithTitle:@"按原分辨率显示（更清晰）"];
-    [gScreenModePop addItemWithTitle:@"铺满屏幕（画面更大）"];
+    [gScreenModePop addItemWithTitle:@"铺满整屏（占满全部屏幕）"];
+    [gScreenModePop addItemWithTitle:@"按原分辨率 1:1（最清晰，四周留白）"];
+    [gScreenModePop addItemWithTitle:@"拉伸铺满（无黑边，会变形）"];
     gScreenModePop.font = [NSFont systemFontOfSize:12];
     NSStackView *modeRow = [NSStackView stackViewWithViews:@[modeLabel, gScreenModePop]];
     modeRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     modeRow.spacing = 8;
     [optStack addArrangedSubview:modeRow];
 
+    /* 投到哪块屏: 多显示器时可以让画面铺满扩展屏 */
+    NSTextField *scrLabel = [NSTextField labelWithString:@"投屏屏幕："];
+    scrLabel.font = [NSFont systemFontOfSize:12];
+    gScreenPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 250, 24) pullsDown:NO];
+    gScreenPop.font = [NSFont systemFontOfSize:12];
+    [self refreshScreenList];
+    NSStackView *scrRow = [NSStackView stackViewWithViews:@[scrLabel, gScreenPop]];
+    scrRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    scrRow.spacing = 8;
+    [optStack addArrangedSubview:scrRow];
+
     gSrgbBtn = [self switchBox:@"画质增强(全色域 sRGB)" on:YES];
     gHighFpsBtn = [self switchBox:@"允许 60 帧(画面更跟手)" on:YES];
     gHwDecodeBtn = [self switchBox:@"硬件解码(VideoToolbox,延迟更低)" on:YES];
-    gLowLatencyBtn = [self switchBox:@"最低延迟(关闭时钟同步,可能轻微抖动)" on:NO];
+    gLowLatencyBtn = [self switchBox:@"最低延迟(关闭时钟同步,可能轻微抖动)" on:YES];
     for (NSButton *b in @[gSrgbBtn, gHighFpsBtn, gHwDecodeBtn, gLowLatencyBtn]) {
         [optStack addArrangedSubview:b];
     }
@@ -440,6 +459,24 @@ static void ShowMainWindow(void) {
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)f { if (!f) ShowMainWindow(); return YES; }
 - (void)applicationWillTerminate:(NSNotification *)n { if (gEngine) [gEngine stop]; }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
+/* 列出本机显示器: 第一项"跟随窗口", 其后按序排列 */
+- (void)refreshScreenList {
+    NSArray *screens = [NSScreen screens];
+    NSInteger keep = gScreenPop.indexOfSelectedItem;
+    [gScreenPop removeAllItems];
+    [gScreenPop addItemWithTitle:@"跟随窗口所在屏"];
+    for (NSUInteger i = 0; i < [screens count]; i++) {
+        NSScreen *sc = [screens objectAtIndex:i];
+        NSRect f = [sc frame];
+        NSString *title = (i == 0) ? @"主屏" : [NSString stringWithFormat:@"显示器 %lu (%lux%lu)",
+            (unsigned long)(i + 1), (unsigned long)f.size.width, (unsigned long)f.size.height];
+        [gScreenPop addItemWithTitle:title];
+    }
+    if (keep >= 0 && keep < (NSInteger)[gScreenPop numberOfItems]) {
+        [gScreenPop selectItemAtIndex:keep];
+    }
+}
+
 - (NSButton *)switchBox:(NSString *)title on:(BOOL)on {
     NSButton *b = [[NSButton alloc] init];
     b.buttonType = NSButtonTypeSwitch;

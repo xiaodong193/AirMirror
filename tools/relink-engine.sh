@@ -21,6 +21,12 @@ FW="${2:?需要 framework 目录}"
 PLIST_A="${3:?需要 libplist 静态库}"
 HOME_LIB="${4:?需要 Homebrew 的 lib 目录}"
 
+# 规整成单行: cmake 生成的是单行命令, 历史残留可能多出一行
+if [ "$(wc -l < "$LINK")" -gt 1 ]; then
+  awk 'NR==1 { printf "%s ", $0; next } { printf "%s ", $0 }' "$LINK" > "$LINK.tmp"
+  mv "$LINK.tmp" "$LINK"
+fi
+
 [ -f "$LINK" ] || { echo "错误: 找不到链接命令文件 $LINK"; exit 1; }
 [ -f "$PLIST_A" ] || { echo "错误: 找不到 libplist 静态库 $PLIST_A"; exit 1; }
 
@@ -47,8 +53,16 @@ if [ "$(uname -s)" = "Darwin" ] && ! grep -q -- "-framework Cocoa" "$LINK"; then
 fi
 
 # 闸门 2: 必须有 crypto(否则 AirPlay 配对握手会失败)
+# pkg-config 桩解析出来的链接命令不一定带 -lcrypto, 这里补上框架内的那份
 if ! grep -q -- "-lcrypto" "$LINK"; then
-  echo "错误: 链接命令里没有 -lcrypto"
+  echo "链接命令里没有 -lcrypto, 补上框架内的 libcrypto"
+  # 必须插到同一行末尾: link.txt 原本是单行命令,
+  # 用 >> 追加会落到下一行变成独立命令, 用 sed 的 $ 又会被 shell 转义吃掉, 所以用 awk。
+  awk -v extra=" -L$FW/lib -lcrypto" 'NR==1 { print $0 extra; next } { print }' "$LINK" > "$LINK.tmp"
+  mv "$LINK.tmp" "$LINK"
+fi
+if ! grep -q -- "-lcrypto" "$LINK"; then
+  echo "错误: 链接命令里仍然没有 -lcrypto"
   exit 1
 fi
 
