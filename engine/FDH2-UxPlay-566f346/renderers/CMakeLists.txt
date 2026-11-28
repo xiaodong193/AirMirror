@@ -57,6 +57,12 @@ endif()
 
 add_library( renderers STATIC ${RENDERER_SOURCES} )
 
+if( APPLE )
+  # macos_window.m 需要 ARC: 它用 __weak 缓存视频窗口,
+  # 视频流断开时 GStreamer 会销毁该窗口, 弱引用会自动置 nil, 避免访问已释放对象。
+  set_source_files_properties(macos_window.m PROPERTIES COMPILE_FLAGS "-fobjc-arc" )
+endif()
+
 target_link_libraries ( renderers PUBLIC airplay )
 
 if( APPLE )

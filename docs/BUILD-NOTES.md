@@ -338,3 +338,40 @@ appsrc ! queue(max-size-time=500ms, 不 leaky) ! parser ! decoder
   这才是低延迟的正确实现。
 
 低延迟的三个来源(按效果排序): 硬件解码 > 解码后 leaky queue > sink 关闭时钟同步。
+
+## 17. 停止投屏时闪退: 定时器还在操作已被销毁的窗口
+
+真机现象: 停止投屏后 uxplay 闪退。崩溃报告(uxplay-*.ips):
+
+~~~
+EXC_BAD_ACCESS (SIGSEGV)  主线程
+  objc_msgSend
+  -[NSWindow _verifyDefaultButtonCell:]
+  -[NSWindow displayIfNeeded]
+  ...
+~~~
+
+原因: 视频流断开时 GStreamer 销毁了视频窗口, 但我们的定时回调还在每 200ms 跑,
+而且缓存了那个窗口的**强引用**, 于是继续去 setFrame/orderFront 一个已释放的对象,
+AppKit 的显示周期回调再去访问它 -> 野指针 SIGSEGV。
+
+三处修复:
+
+1. 缓存改成 **__weak**: 窗口销毁后弱引用自动置 nil, 从根上避免野指针。
+   (因此 macos_window.m 必须用 ARC 编译: renderers/CMakeLists.txt 里给这个文件
+   加 set_source_files_properties(macos_window.m PROPERTIES COMPILE_FLAGS "-fobjc-arc"))
+2. **渲染器销毁时摘掉定时器**: video_renderer_destroy() 里 g_source_remove。
+3. 找不到可见窗口时直接放弃, 不再拿缓存窗口去操作。
+
+## 18. 全屏一直退化成"窗口": 是我自己的误判
+
+整屏设置(setFrame 成整个屏幕)之后**立刻**用 isVisible 判断"窗口是不是被隐藏了"——
+但 setFrame 之后窗口还没重新布局, isVisible 会瞬时为 NO, 于是刚设成整屏就被降级回工作区高度,
+结果永远只是工作区大小, 看着就是"还是窗口"。
+
+改成: 设完不判断, 由**下一轮**来判断(下一轮如果连可见窗口都找不到, 说明整屏确实把窗口藏了,
+那时才降级并 orderFront 救回来)。
+
+另外实测确认: GStreamer 的窗口**确实不能超过工作区高度**, 超了会被隐藏。
+所以主屏上想占满"全部屏幕"(含 Dock 区), 需要让 macOS 自动隐藏 Dock;
+扩展屏上工作区就是整屏, 可以直接铺满。

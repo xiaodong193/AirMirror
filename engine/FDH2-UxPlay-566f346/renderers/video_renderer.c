@@ -630,12 +630,18 @@ static gboolean macos_fullscreen_try(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static guint macos_fullscreen_timer = 0;
+
 static void macos_request_fullscreen(GstElement *pipeline, int src_w, int src_h) {
     macos_fullscreen_tries = 0;
     if (!macos_video_sink) macos_video_sink = macos_find_video_sink(pipeline);
     macos_src_w = src_w;
     macos_src_h = src_h;
-    g_timeout_add(200, macos_fullscreen_try, pipeline);
+    if (macos_fullscreen_timer) {
+        g_source_remove(macos_fullscreen_timer);
+        macos_fullscreen_timer = 0;
+    }
+    macos_fullscreen_timer = g_timeout_add(200, macos_fullscreen_try, pipeline);
 }
 #endif
 
@@ -899,6 +905,15 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
 }
 
 void video_renderer_destroy() {
+#ifdef __APPLE__
+    /* 视频流断开时必须停掉这个定时器: 否则它会继续去操作
+       已经被 GStreamer 销毁的窗口 -> EXC_BAD_ACCESS */
+    if (macos_fullscreen_timer) {
+        g_source_remove(macos_fullscreen_timer);
+        macos_fullscreen_timer = 0;
+    }
+    macos_video_sink = NULL;
+#endif
     for (int i = 0; i < n_renderers; i++) {
         if (renderer_type[i]) {
             video_renderer_destroy_instance(renderer_type[i]);

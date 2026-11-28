@@ -28,7 +28,11 @@
 /* 记住上一次找到的视频窗口。
    整屏设置有可能让 GStreamer 把窗口隐藏(不在可见窗口列表里),
    但对象还在, 可以用缓存的句柄把它改回工作区大小并重新显示。 */
-static NSWindow *am_last_win = nil;
+/* 必须用弱引用: 视频流断开时 GStreamer 会销毁这个窗口,
+   缓存里的强引用会变成野指针, 之后再去 setFrame/orderFront
+   会让 AppKit 的显示周期回调访问已释放对象 -> EXC_BAD_ACCESS。
+   弱引用在窗口销毁后自动置 nil, 从根上避免。 */
+static __weak NSWindow *am_last_win = nil;
 /* 整屏是否可用: 一旦发现整屏把窗口藏了, 就降级为"只占工作区高度" */
 static int am_full_ok = 1;
 
@@ -47,12 +51,13 @@ static int find_video_window(NSWindow **out_win, NSScreen **out_scr) {
         return -1;
     }
     if (am_last_win) {
-        /* 上次可见、现在不见了 => 整屏把它藏了 => 降级 */
+        /* 上次可见、现在不见了 => 整屏把它藏了 => 降级并把它救回来 */
         am_full_ok = 0;
         *out_win = am_last_win;
         *out_scr = [am_last_win screen] ?: [NSScreen mainScreen];
         return 2;
     }
+    /* 窗口对象已经被销毁(弱引用已置 nil): 什么都不做, 等下一轮 */
     return 0;
 }
 
@@ -107,14 +112,11 @@ static int fill_screen_on_main_thread(void) {
                                     full.size.width, h);
         @try {
             [win setFrame:target display:NO];
-            if (![win isVisible]) {
-                /* 被 GStreamer 隐藏了(整屏超出工作区时可能发生) -> 退回工作区高度并重新显示 */
-                am_full_ok = 0;
-                NSRect safe = NSMakeRect(full.origin.x, full.origin.y + (full.size.height - vis.size.height),
-                                         full.size.width, vis.size.height);
-                [win setFrame:safe display:NO];
-                [win orderFront:nil];
-            }
+            /* 注意: 这里不要立刻用 isVisible 判断"是否被隐藏"。
+               setFrame 之后窗口还没重新布局, isVisible 可能瞬时为 NO(实测会误判),
+               于是刚设成整屏就被降级回去, 结果永远只是工作区大小。
+               真正的判定交给下一轮: 下一轮如果连可见窗口都找不到,
+               说明整屏确实把窗口藏了, 那时再降级并 orderFront 救回来。 */
         } @catch (NSException *e) {
             return -1;
         }
