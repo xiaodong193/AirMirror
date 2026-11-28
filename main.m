@@ -233,6 +233,9 @@ static NSString *NetworkSummary(void) {
 @end
 
 static EngineRunner *gEngine = nil;
+/* 服务是否应当运行(用于引擎异常退出后自动拉起) */
+static BOOL gServiceShouldRun = NO;
+static int gEngineRestartCount = 0;
 static NSTextField *gStatusDot, *gStatusText, *gNameField;
 static NSTextView *gLogView;
 static NSButton *gStartButton;
@@ -277,6 +280,19 @@ static void StartEngine(void) {
         SetStatus(NSColor.systemGrayColor, @"服务未运行");
         gStartButton.title = @"启动投屏服务";
         RefreshStatusItem();
+        /* 已知 GStreamer 在停止投屏、销毁视频窗口时可能让 uxplay 异常退出。
+           这里兜底: 自动把引擎拉起来, 用户无感; 连续失败 5 次后停止并提示。 */
+        if (gServiceShouldRun && code != 0) {
+            int n = ++gEngineRestartCount;
+            if (n <= 5) {
+                AppendLog([NSString stringWithFormat:@"[%@] 2 秒后自动重启引擎（第 %d/5 次）", NowStamp(), n]);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    if (gServiceShouldRun && !gEngine.isRunning) StartEngine();
+                });
+            } else {
+                AppendLog(@"[--:--:--] 引擎连续异常退出 5 次，已停止自动重启，请查看运行日志");
+            }
+        }
     };
     NSString *name = [gNameField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     EngineOptions *opt = [[EngineOptions alloc] init];
@@ -290,7 +306,12 @@ static void StartEngine(void) {
     opt.hwDecode = (gHwDecodeBtn.state == NSControlStateValueOn);
     opt.lowLatency = (gLowLatencyBtn.state == NSControlStateValueOn);
     BOOL ok = [gEngine startWithOptions:opt];
-    if (ok) { SetStatus(NSColor.systemGreenColor, @"服务已启动，等待投屏…"); gStartButton.title = @"停止投屏服务"; }
+    if (ok) {
+        gServiceShouldRun = YES;
+        gEngineRestartCount = 0;
+        SetStatus(NSColor.systemGreenColor, @"服务已启动，等待投屏…");
+        gStartButton.title = @"停止投屏服务";
+    }
     else SetStatus(NSColor.systemRedColor, @"服务启动失败，请查看运行日志");
     RefreshStatusItem();
 }
