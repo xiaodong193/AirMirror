@@ -130,6 +130,21 @@ static void *worker(void *arg) {
       }
     });
     logline("ROUND %d before-teardown: %s winCount=%d", i, [desc UTF8String], (int)[[[NSApplication sharedApplication] windows] count]);
+    /* AIRMIRROR 诊断: 复刻引擎的窗口匹配逻辑, 打印真实判定过程 */
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      Class vc = NSClassFromString(@"GstOSXVideoSinkWindow");
+      Class gc = NSClassFromString(@"GstGLView");
+      logline("MATCHER: NSClassFromString(GstOSXVideoSinkWindow)=%p NSClassFromString(GstGLView)=%p",
+              (__bridge void *)vc, (__bridge void *)gc);
+      int idx = 0;
+      for (NSWindow *x in [[NSApplication sharedApplication] windows]) {
+        NSString *wc = NSStringFromClass([x class]);
+        NSString *cc = x.contentView ? NSStringFromClass([x.contentView class]) : @"(nil)";
+        int m = (vc && [x isKindOfClass:vc]) || (gc && [x.contentView isKindOfClass:gc]);
+        logline("  win[%d] class=%s visible=%d content=%s matcher=%d", idx++,
+                [wc UTF8String], [x isVisible] ? 1 : 0, [cc UTF8String], m);
+      }
+    });
 
     if (g_mode == 6 || g_mode == 7) {
       /* 复刻我们 App 的全屏轮询: 旧逻辑(6)取第一个可见窗口, 新逻辑(7)按类名认准视频窗口 */

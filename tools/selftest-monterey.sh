@@ -80,6 +80,19 @@ else
 fi
 
 echo ""
+echo "--- 5b. 引擎日志里的连接信息(投屏一轮之后才有内容) ---"
+LOG=/tmp/airmirror-engine.log
+if [ -f "$LOG" ]; then
+  echo "文件: $LOG ($(wc -l < "$LOG" | tr -d ' ') 行)"
+  grep -E "connection request from|starting mirroring|closed by client|no longer true|^Remote:" "$LOG" | tail -12
+  echo "(解读: 'connection request from 名字 (型号)' = 外壳已认出发送端;"
+  echo "       'starting mirroring' = 画面已起流;"
+  echo "       'closed by client' / 'no longer true' = 客户端断开)"
+else
+  echo "!! 没找到 $LOG —— 引擎日志没落盘, 或 App 还没启动过"
+fi
+
+echo ""
 echo "--- 6. 结论 ---"
 echo "请把上面全部输出 + 截图发回, 重点看:"
 echo "  a) 引擎参数里有没有 -fs / -srgb"

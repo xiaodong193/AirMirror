@@ -67,16 +67,44 @@ static int am_full_ok = 1;
    全屏过渡被反复打断 -> 临时窗口被释放 -> 显示周期仍引用它 -> 野指针。 */
 static int am_is_video_window(NSWindow *w) {
     if (!w) return 0;
-    static Class video_cls = nil;
-    static Class glview_cls = nil;
+    /* 真机(Monterey 12.7.6)窗口实况(find miss 转储, 2026-11-28):
+       win[0] class=GstGLNSWindow visible=1 content=GstGLNSView
+       即真机上 uxplay 实际用的是 GStreamer OpenGL 一族的窗口类(glimagesink 后端),
+       不是 osxvideosink 的 GstOSXVideoSinkWindow/GstGLView。
+       两套类名都要认, 否则真机 100% miss —— 这正是 v1.3.0/v1.3.1 全屏失效的根因。 */
+    static Class win_cls[2] = { nil, nil };
+    static Class view_cls[2] = { nil, nil };
     static int cls_checked = 0;
     if (!cls_checked) {
         cls_checked = 1;
-        video_cls = NSClassFromString(@"GstOSXVideoSinkWindow");
-        glview_cls = NSClassFromString(@"GstGLView");
+        win_cls[0]  = NSClassFromString(@"GstOSXVideoSinkWindow");
+        view_cls[0] = NSClassFromString(@"GstGLView");
+        win_cls[1]  = NSClassFromString(@"GstGLNSWindow");
+        view_cls[1] = NSClassFromString(@"GstGLNSView");
+        if ((!win_cls[0] && !win_cls[1]) || (!view_cls[0] && !view_cls[1])) {
+            am_log("matcher: class lookup failed win=[osx:%p glns:%p] view=[gl:%p glns:%p]",
+                   win_cls[0], win_cls[1], view_cls[0], view_cls[1]);
+        }
+    } else if ((!win_cls[0] && !win_cls[1]) || (!view_cls[0] && !view_cls[1])) {
+        /* 插件加载晚于首次调用时补查(查到即止, 不刷日志) */
+        if (!win_cls[0])  win_cls[0]  = NSClassFromString(@"GstOSXVideoSinkWindow");
+        if (!view_cls[0]) view_cls[0] = NSClassFromString(@"GstGLView");
+        if (!win_cls[1])  win_cls[1]  = NSClassFromString(@"GstGLNSWindow");
+        if (!view_cls[1]) view_cls[1] = NSClassFromString(@"GstGLNSView");
     }
-    if (video_cls && [w isKindOfClass:video_cls]) return 1;
-    if (glview_cls && [w.contentView isKindOfClass:glview_cls]) return 1;
+    for (int i = 0; i < 2; i++) {
+        if (win_cls[i] && [w isKindOfClass:win_cls[i]]) return 1;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (view_cls[i] && [w.contentView isKindOfClass:view_cls[i]]) return 1;
+    }
+    /* 保守兜底: GStreamer 自建窗口类名都以 "Gst" 开头; AppKit 的全屏过渡辅助窗口
+       (_NSFullScreenTransitionOverlayWindow / NSToolbarFullScreenWindow 等)
+       类名不含 Gst 前缀, 天然排除。到这里还不认的窗口一律不碰。 */
+    @try {
+        NSString *wc = NSStringFromClass([w class]);
+        if ([wc hasPrefix:@"Gst"]) return 1;
+    } @catch (NSException *e) {}
     return 0;
 }
 
@@ -95,13 +123,21 @@ static int find_video_window(NSWindow **out_win, NSScreen **out_scr) {
         for (NSWindow *w in [app windows]) {
             if (![w isVisible]) continue;
             if (!am_is_video_window(w)) continue;   /* 只要 GStreamer 的视频窗口 */
-            if (am_last_win != w) am_fs_last_toggle = 0;  /* 换了新窗口 => 允许重新发起 */
+            if (am_last_win != w) {
+                am_fs_last_toggle = 0;  /* 换了新窗口 => 允许重新发起 */
+                /* 记录命中的是哪一类窗口: osxvideosink 与 glimagesink 的类名不同,
+                   换窗口时打一次, 便于真机确认当前生效的是哪条渲染路径。 */
+                NSString *wc = NSStringFromClass([w class]);
+                NSString *cc = w.contentView ? NSStringFromClass([w.contentView class]) : @"(nil)";
+                am_log("match: win class=%s content=%s", [wc UTF8String], [cc UTF8String]);
+            }
             am_last_win = w;
             *out_win = w;
             *out_scr = [w screen] ?: [NSScreen mainScreen];
             return 1;
         }
     } @catch (NSException *e) {
+        am_log("find_video_window: exception %s", [[e name] UTF8String]);
         return -1;
     }
     if (am_last_win) {
@@ -110,6 +146,22 @@ static int find_video_window(NSWindow **out_win, NSScreen **out_scr) {
         *out_win = am_last_win;
         *out_scr = [am_last_win screen] ?: [NSScreen mainScreen];
         return 2;
+    }
+    /* 一个可见窗口都没匹配上: 打印引擎实际看到的全部窗口, 诊断匹配为何失败。
+       只在每次"从找不到到仍然找不到"时打印一次, 避免刷屏。 */
+    static int miss_logged = 0;
+    if (!miss_logged) {
+        miss_logged = 1;
+        @try {
+            int idx = 0;
+            for (NSWindow *w in [[NSApplication sharedApplication] windows]) {
+                NSString *wc = NSStringFromClass([w class]);
+                NSString *cc = w.contentView ? NSStringFromClass([w.contentView class]) : @"(nil)";
+                am_log("find miss: win[%d] class=%s visible=%d content=%s",
+                       idx++, [wc UTF8String], [w isVisible] ? 1 : 0, [cc UTF8String]);
+            }
+            if (idx == 0) am_log("find miss: [app windows] 为空");
+        } @catch (NSException *e) {}
     }
     /* 窗口对象已经被销毁(弱引用已置 nil): 什么都不做, 等下一轮 */
     return 0;

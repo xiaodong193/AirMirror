@@ -164,7 +164,8 @@ say "6/8 编译外壳(Objective-C: CLT 的 Swift 运行时没有 x86_64 切片)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 clang -arch $ARCH -mmacosx-version-min=$MINOS -fobjc-arc \
-  -framework Cocoa -framework CoreWLAN "$ROOT/main.m" -o "$APP/Contents/MacOS/AirMirror"
+  -I"$ROOT" -framework Cocoa -framework CoreWLAN \
+  "$ROOT/main.m" "$ROOT/clientinfo.m" -o "$APP/Contents/MacOS/AirMirror"
 cp "$BUILD/uxplay" "$APP/Contents/MacOS/uxplay"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 printf "APPL????" > "$APP/Contents/PkgInfo"
@@ -178,11 +179,24 @@ ditto "$FW/libexec" "$APP/Contents/Frameworks/GStreamer.framework/libexec"
 mkdir -p "$APP/Contents/Resources/gstreamer"
 REG_TMP="$CROSS/registry-warm.bin"
 rm -f "$REG_TMP"
+# 预热 registry 必须按 x86_64 跑: 打��补丁的 libgstosxvideo.dylib 是 x86_64-only,
+# 在 Apple Silicon 上按本机架构预热会因为架构不匹配而加载失败,
+# 结果 registry 里独缺 osxvideosink(实测 234 个插件里只有它没进去)。
+# 产物只跑在 Intel 上, 所以用 Rosetta 预热才是对的。
+ROSA=""
+if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+  ROSA="/usr/bin/arch -x86_64"
+  echo "预热 registry: 用 Rosetta(x86_64)"
+else
+  echo "警告: 没有 Rosetta, 只能按本机架构预热; 若本机是 arm64, osxvideosink 会缺失"
+fi
 env GST_REGISTRY="$REG_TMP" GST_REGISTRY_FORK=no \
     GST_PLUGIN_SYSTEM_PATH="$FW/lib/gstreamer-1.0" \
     GST_PLUGIN_SCANNER="$FW/libexec/gstreamer-1.0/gst-plugin-scanner" \
     DYLD_LIBRARY_PATH="$FW/lib" \
-    "$FW/bin/gst-inspect-1.0" > /dev/null
+    $ROSA "$FW/bin/gst-inspect-1.0" > /dev/null
+# 闸门: registry 里必须有 osxvideosink, 否则真机强制 -vs osxvideosink 会建不出 sink
+grep -aq osxvideosink "$REG_TMP" || { echo "错误: 预热后的 registry 里没有 osxvideosink"; exit 1; }
 [ -f "$REG_TMP" ] && cp "$REG_TMP" "$APP/Contents/Resources/gstreamer/registry.bin"
 
 say "8/8 打包 zip(App + README + 对应源码)"
@@ -192,6 +206,8 @@ mkdir -p "$STAGE/source"
 ditto "$APP" "$STAGE/AirMirror-Monterey.app"
 cp "$ROOT/README-Monterey.md" "$STAGE/README-Monterey.md"
 cp "$ROOT/main.m" "$STAGE/source/AirMirror-main.m"
+cp "$ROOT/clientinfo.h" "$STAGE/source/AirMirror-clientinfo.h"
+cp "$ROOT/clientinfo.m" "$STAGE/source/AirMirror-clientinfo.m"
 cp "$ROOT/Info.plist" "$STAGE/source/AirMirror-Info.plist"
 cp "$ROOT/engine/FDH2-UxPlay-566f346/LICENSE" "$STAGE/source/LICENSE"
 mkdir -p "$STAGE/source/UxPlay-1.74"
@@ -209,3 +225,18 @@ echo
 echo "验证:"
 echo "  file $APP/Contents/MacOS/uxplay    # 应为 x86_64"
 echo "  otool -l $APP/Contents/MacOS/uxplay | grep -A2 LC_RPATH"
+echo "  file $APP/Contents/MacOS/AirMirror # 应为 x86_64"
+# 闸门: 外壳必须带连接信息解析(否则界面不会显示设备/IP/分辨率)
+# 注意: Mach-O 里的 CFString 中文常量是 UTF-16LE, 用 grep 查 UTF-8 字符串会漏判,
+# 所以这里用 python 同时按两种编码查。
+python3 - "$APP/Contents/MacOS/AirMirror" <<'PYGATE'
+import sys
+data = open(sys.argv[1], "rb").read()
+need = ["投屏中", "正在建立投屏", "connection request from", "raop_rtp_mirror starting mirroring"]
+missing = [n for n in need
+           if n.encode("utf-8") not in data and n.encode("utf-16-le") not in data]
+if missing:
+    print("错误: 外壳里缺少这些字符串:", missing)
+    sys.exit(1)
+print("  外壳含连接信息相关字符串: OK")
+PYGATE

@@ -5,6 +5,7 @@
 #include <ifaddrs.h>
 #include <arpa/inet.h>
 #include <net/if.h>
+#import "clientinfo.h"
 #include <sys/socket.h>
 
 static NSString *NowStamp(void) {
@@ -128,6 +129,8 @@ static NSString *NetworkSummary(void) {
 @interface EngineRunner : NSObject
 @property (nonatomic, copy) NSString *binaryPath;
 @property (nonatomic, strong) NSTask *task;
+/* 引擎 stdout 的字节缓冲: 攒够整行再解码 */
+@property (nonatomic, strong) NSMutableData *pendingData;
 @property (nonatomic, copy) void (^onLog)(NSString *);
 @property (nonatomic, copy) void (^onExit)(int);
 - (BOOL)isRunning;
@@ -175,6 +178,17 @@ static NSString *NetworkSummary(void) {
     if (opt.srgb) [args addObject:@"-srgb"];
     if (opt.hwDecode) [args addObjectsFromArray:@[@"-vd", @"vtdec"]];
     if (opt.h265) [args addObject:@"-h265"];
+    /* v1.3.3: 强制走 osxvideosink。
+       实测(捆绑框架自带 gst-inspect 读 Rank): glimagesink=secondary(128), osxvideosink=marginal(64),
+       autovideosink 取 Rank 高者 => 真机实际选中 glimagesink, 窗口类 GstGLNSWindow 定义在 libgstgl 里,
+       不在 v1.3.1 墓碑补丁(osxvideosink)的覆盖范围 => 补丁对真机实际窗口不生效。
+       强制 osxvideosink 后, 补丁才落在真正在用的窗口上。
+       设 AM_VIDEOSINK=autovideosink 可切回旧路径, 供真机 A/B 对照。 */
+    NSString *vsink = [[NSProcessInfo processInfo] environment][@"AM_VIDEOSINK"] ?: @"osxvideosink";
+    [args addObjectsFromArray:@[@"-vs", vsink]];
+    if (self.onLog) self.onLog([NSString stringWithFormat:@"[%@] 视频 sink: %@", NowStamp(), vsink]);
+    [[NSString stringWithFormat:@"%@\n", vsink] writeToFile:@"/tmp/airmirror-sink.txt"
+                                                     atomically:YES encoding:NSUTF8StringEncoding error:nil];
     /* -p2p 只在 macOS + Bonjour 下可用, 且必须与 -pin 同时使用 */
     if (opt.pin || opt.p2p) [args addObject:@"-pin"];
     if (opt.p2p) [args addObject:@"-p2p"];
@@ -195,6 +209,7 @@ static NSString *NetworkSummary(void) {
     /* 画面模式: fit = 按源分辨率 1:1 显示(不放大), fill = 铺满屏幕 */
     env[@"AM_SCREEN_MODE"] = opt.screenMode.length ? opt.screenMode : @"fill";
     env[@"AM_STATE_FILE"] = @"/tmp/airmirror-screen-state.txt";
+    env[@"AM_VIDEOSINK"] = vsink;
     env[@"AM_TARGET_SCREEN"] = [NSString stringWithFormat:@"%ld", (long)opt.targetScreen];
     /* 对照实验: 默认不调整投屏窗口尺寸(反复 setFrame 会让 AppKit 的显示周期
        引用窗口, 视频流断开窗口被释放后就会 EXC_BAD_ACCESS)。确认为安全后再放开。 */
@@ -220,6 +235,8 @@ static NSString *NetworkSummary(void) {
     t.environment = env;
     NSPipe *pipe = [NSPipe pipe];
     t.standardOutput = pipe; t.standardError = pipe;
+    /* 每次启动引擎都重置字节缓冲, 免得上一轮剩的半行粘到这一轮第一行上 */
+    self.pendingData = [NSMutableData data];
     __weak typeof(self) wself = self;
     t.terminationHandler = ^(NSTask *task) {
         __strong typeof(wself) s = wself;
@@ -233,8 +250,25 @@ static NSString *NetworkSummary(void) {
         __strong typeof(wself) s = wself;
         NSData *dd = [h availableData];
         if (!dd.length) { [h setReadabilityHandler:nil]; return; }
-        NSString *line = [[NSString alloc] initWithData:dd encoding:NSUTF8StringEncoding];
-        if (s && line && s.onLog) dispatch_async(dispatch_get_main_queue(), ^{ s.onLog(line); });
+        /* 按字节攒, 凑够整行再交给上层:
+             1) 一次读取不等于一行, 逐块解码会把半行丢掉;
+             2) UTF-8 汉字可能被拆在两块之间, 逐块解码会整块变 nil(日志里汉字消失)。
+           所以这里只解码「到最后一个换行为止」的完整片段, 剩下的半行留到下次。 */
+        if (!s.pendingData) s.pendingData = [NSMutableData data];
+        [s.pendingData appendData:dd];
+        const uint8_t *bytes = (const uint8_t *)s.pendingData.bytes;
+        NSUInteger len = s.pendingData.length;
+        NSUInteger cut = NSNotFound;
+        for (NSUInteger i = len; i > 0; i--) {
+            if (bytes[i - 1] == '\n') { cut = i - 1; break; }
+        }
+        if (cut == NSNotFound) return;          /* 还没攒够一行 */
+        NSData *complete = [s.pendingData subdataWithRange:NSMakeRange(0, cut + 1)];
+        [s.pendingData replaceBytesInRange:NSMakeRange(0, cut + 1) withBytes:NULL length:0];
+        NSString *text = [[NSString alloc] initWithData:complete encoding:NSUTF8StringEncoding];
+        if (!text) text = [[NSString alloc] initWithData:complete encoding:NSISOLatin1StringEncoding];
+        if (!text) return;
+        if (s.onLog) dispatch_async(dispatch_get_main_queue(), ^{ s.onLog(text); });
     }];
     @try { [t launch]; } @catch (NSException *e) {
         if (self.onLog) self.onLog([NSString stringWithFormat:@"[%@] 引擎启动失败: %@", NowStamp(), e.reason]);
@@ -265,9 +299,43 @@ static NSPopUpButton *gScreenModePop, *gScreenPop, *gResPop, *gFpsPop, *gCodecPo
 static NSButton *gSrgbBtn, *gHwDecodeBtn, *gPinBtn, *gP2PBtn;
 static NSTextField *gPinLabel;
 static NSStatusItem *gStatusItem;
+
+/* 投屏连接信息: 由引擎日志解析而来(设备名/型号/IP/分辨率/时长) */
+static AMClientInfo *gClientInfo = nil;
+static NSTextField *gConnDevice, *gConnAddr, *gConnVideo, *gConnDur;
+static NSStackView *gConnStack = nil;
+static NSTimer *gConnTimer = nil;
+/* 服务是否在运行: 只有服务在跑时, 状态行才由连接状态接管 */
+static BOOL gServiceRunning = NO;
+/* 上一次刷新界面时显示的连接状态, 用来避免重复刷菜单栏标题 */
+static AMClientState gShownState = AMClientStateNone;
 static NSMenu *gStatusMenu;
 static NSMenuItem *gToggleItem;
 static NSWindow *gWindow;
+
+/* 引擎日志同时落一份到 /tmp/airmirror-engine.log:
+   目标机上不方便看窗口日志时, 可以直接 grep 这个文件核对连接信息。 */
+static NSString *const AMEngineLogPath = @"/tmp/airmirror-engine.log";
+
+static void AppendEngineLogFile(NSString *raw) {
+    NSString *line = [raw stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!line.length) return;
+    NSString *text = [line stringByAppendingString:@"\n"];
+    NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d.length) return;
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:AMEngineLogPath];
+    if (!fh) {
+        [[NSFileManager defaultManager] createFileAtPath:AMEngineLogPath contents:nil attributes:nil];
+        fh = [NSFileHandle fileHandleForWritingAtPath:AMEngineLogPath];
+    }
+    if (!fh) return;
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:d];
+        [fh closeFile];
+    } @catch (NSException *e) { /* 落盘失败不影响主流程 */ }
+}
 
 static void AppendLog(NSString *raw) {
     NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -336,12 +404,59 @@ static void SetStatus(NSColor *c, NSString *text) {
     gStatusText.stringValue = text;
 }
 
+/* 把解析出来的连接信息刷到界面上(必须在主线程调用) */
+static void RefreshClientUI(void) {
+    if (!gClientInfo) return;
+    AMClientState st = gClientInfo.state;
+
+    /* 状态行: 服务在跑时, 由连接状态决定显示什么 */
+    if (gServiceRunning) {
+        NSString *txt = [gClientInfo statusText];
+        if (![gStatusText.stringValue isEqualToString:txt]) {
+            gStatusText.stringValue = txt;
+            gStatusDot.textColor = (st == AMClientStateActive) ? NSColor.systemBlueColor
+                                 : (st == AMClientStatePending ? NSColor.systemOrangeColor
+                                 : NSColor.systemGreenColor);
+        }
+    }
+
+    /* 连接信息面板: 没有客户端时整块隐藏(NSStackView 会自动折叠) */
+    if (gConnStack) {
+        BOOL show = (st != AMClientStateNone);
+        gConnStack.hidden = !show;
+        if (show) {
+            gConnDevice.stringValue = [gClientInfo deviceDisplay] ?: @"（未知设备）";
+            gConnAddr.stringValue = gClientInfo.clientIP.length ? gClientInfo.clientIP : @"—";
+            NSString *res = [gClientInfo resolutionText];
+            NSString *codec = gClientInfo.codec.length ? [gClientInfo.codec uppercaseString] : @"";
+            gConnVideo.stringValue = res.length ? (codec.length ? [NSString stringWithFormat:@"%@  %@", res, codec] : res)
+                                                 : @"—";
+            gConnDur.stringValue = [gClientInfo durationText] ?: @"—";
+        }
+    }
+
+    /* 菜单栏: 投屏中时把标题改成「投屏中」 */
+    if (st != gShownState) {
+        gShownState = st;
+        if (gStatusItem && gStatusItem.button)
+            gStatusItem.button.title = (st == AMClientStateActive) ? @"投屏中" : @"投屏";
+    }
+}
+
+/* 引擎日志入口: 喂给连接信息解析器 */
+static void ScanForClientInfo(NSString *chunk) {
+    if (!gClientInfo) return;
+    [gClientInfo feedLogChunk:chunk];
+    RefreshClientUI();
+}
+
 static NSString *ToggleTitle(void) { return gEngine.isRunning ? @"停止投屏服务" : @"启动投屏服务"; }
 
 static void RefreshStatusItem(void) { gToggleItem.title = ToggleTitle(); }
 
 static void StartEngine(void) {
     /* 每次(重)启动都清掉上一次的 PIN, 避免旧 PIN 一直挂在界面上误导人 */
+    [[NSFileManager defaultManager] removeItemAtPath:AMEngineLogPath error:nil];
     if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
     NSString *bin = ResolveEnginePath();
     if (!bin) {
@@ -351,10 +466,18 @@ static void StartEngine(void) {
     }
     if (!gEngine) { gEngine = [[EngineRunner alloc] init]; gEngine.binaryPath = bin; }
     __weak typeof(gEngine) we = gEngine;
-    gEngine.onLog = ^(NSString *l) { AppendLog(l); ScanForPin(l); };
+    gEngine.onLog = ^(NSString *l) {
+        AppendLog(l);
+        AppendEngineLogFile(l);
+        ScanForPin(l);
+        ScanForClientInfo(l);
+    };
     gEngine.onExit = ^(int code) {
         AppendLog([NSString stringWithFormat:@"[%@] 引擎已退出（退出码 %d）", NowStamp(), code]);
         if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
+        gServiceRunning = NO;
+        [gClientInfo reset];
+        RefreshClientUI();
         SetStatus(NSColor.systemGrayColor, @"服务未运行");
         gStartButton.title = @"启动投屏服务";
         RefreshStatusItem();
@@ -403,7 +526,10 @@ static void StartEngine(void) {
     if (ok) {
         gServiceShouldRun = YES;
         gEngineRestartCount = 0;
-        SetStatus(NSColor.systemGreenColor, @"服务已启动，等待投屏…");
+        gServiceRunning = YES;
+        [gClientInfo reset];
+        RefreshClientUI();
+        SetStatus(NSColor.systemGreenColor, AMStatusWaiting);
         gStartButton.title = @"停止投屏服务";
     }
     else SetStatus(NSColor.systemRedColor, @"服务启动失败，请查看运行日志");
@@ -413,6 +539,9 @@ static void StartEngine(void) {
 static void StopEngine(void) {
     [gEngine stop];
     if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
+    gServiceRunning = NO;
+    [gClientInfo reset];
+    RefreshClientUI();
     SetStatus(NSColor.systemGrayColor, @"正在停止…");
     gStartButton.title = @"启动投屏服务";
     RefreshStatusItem();
@@ -427,11 +556,17 @@ static void ShowMainWindow(void) {
 @end
 @implementation AppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
+    // 连接信息解析器(解析引擎日志)
+    gClientInfo = [[AMClientInfo alloc] init];
     // 窗口
     gWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,520,800)
                                           styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
                                             backing:NSBackingStoreBuffered defer:NO];
     gWindow.title = @"AirMirror 投屏接收";
+    // 关键: 关窗后窗口对象不许被释放。默认 releasedWhenClosed=YES,
+    // 关掉主窗口后 gWindow 就成了悬垂指针, 再点 Dock 图标或菜单栏"显示主窗口"
+    // 会 objc_msgSend 到已释放对象 -> SIGSEGV -> 整个 App 退出。
+    gWindow.releasedWhenClosed = NO;
     gWindow.delegate = self;
     [gWindow center];
     NSStackView *content = [NSStackView stackViewWithViews:@[]];
@@ -448,6 +583,22 @@ static void ShowMainWindow(void) {
     NSStackView *statusRow = [NSStackView stackViewWithViews:@[gStatusDot, gStatusText]];
     statusRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     statusRow.spacing = 8;
+
+    /* 连接信息面板: 客户端连上后显示 设备 / 地址 / 画面 / 时长;
+       没有客户端时整块隐藏(NSStackView 会自动折叠隐藏项, 不留空行) */
+    gConnStack = [NSStackView stackViewWithViews:@[]];
+    gConnStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    gConnStack.alignment = NSLayoutAttributeLeading;
+    gConnStack.spacing = 2;
+    gConnStack.hidden = YES;
+    gConnDevice = [self connValueField];
+    gConnAddr = [self connValueField];
+    gConnVideo = [self connValueField];
+    gConnDur = [self connValueField];
+    [gConnStack addArrangedSubview:[self connRow:@"设备" value:gConnDevice]];
+    [gConnStack addArrangedSubview:[self connRow:@"地址" value:gConnAddr]];
+    [gConnStack addArrangedSubview:[self connRow:@"画面" value:gConnVideo]];
+    [gConnStack addArrangedSubview:[self connRow:@"时长" value:gConnDur]];
 
     NSTextField *tip = [NSTextField wrappingLabelWithString:@"使用方法：在 iPhone / iPad / 另一台 Mac 上打开「控制中心 → 屏幕镜像」，选择本机名称即可开始投屏；投屏画面会以独立窗口显示。设备需与本机在同一 Wi-Fi。"];
     tip.font = [NSFont systemFontOfSize:11];
@@ -571,6 +722,7 @@ static void ShowMainWindow(void) {
     [[gStartButton widthAnchor] constraintEqualToConstant:200].active = YES;
 
     [content addArrangedSubview:statusRow];
+    [content addArrangedSubview:gConnStack];
     [content addArrangedSubview:tip];
     [content addArrangedSubview:sep1];
     [content addArrangedSubview:nameRow];
@@ -579,7 +731,7 @@ static void ShowMainWindow(void) {
     [content addArrangedSubview:logLabel];
     [content addArrangedSubview:scroll];
     [content addArrangedSubview:gStartButton];
-    for (NSView *v in @[tip, sep1, sep2, scroll, optStack])
+    for (NSView *v in @[tip, sep1, sep2, scroll, optStack, gConnStack])
         [[v widthAnchor] constraintEqualToAnchor:content.widthAnchor constant:-36].active = YES;
 
     AppendLog(@"[--:--:--] 提示：首次投屏时 macOS 可能弹出防火墙询问，请选择「允许」。");
@@ -606,6 +758,13 @@ static void ShowMainWindow(void) {
 
     [self setupMainMenu];
 
+    /* 每秒刷新一次「投屏时长」 */
+    gConnTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                 target:self
+                                               selector:@selector(connTick:)
+                                               userInfo:nil
+                                                repeats:YES];
+
     [gWindow makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 
@@ -617,7 +776,10 @@ static void ShowMainWindow(void) {
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return NO; }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)f { if (!f) ShowMainWindow(); return YES; }
-- (void)applicationWillTerminate:(NSNotification *)n { if (gEngine) [gEngine stop]; }
+- (void)applicationWillTerminate:(NSNotification *)n {
+    [gConnTimer invalidate]; gConnTimer = nil;
+    if (gEngine) [gEngine stop];
+}
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
 /* 列出本机显示器: 第一项"跟随窗口", 其后按序排列 */
 - (void)refreshScreenList {
@@ -675,6 +837,35 @@ static void ShowMainWindow(void) {
         gPinLabel.hidden = YES;
     }
 }
+/* 连接信息面板的值字段(等宽数字, 跳秒时不会左右抖) */
+- (NSTextField *)connValueField {
+    NSTextField *v = [NSTextField labelWithString:@"—"];
+    v.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+    v.textColor = [NSColor labelColor];
+    return v;
+}
+/* 连接信息面板的一行: 固定宽度的标题 + 值 */
+- (NSStackView *)connRow:(NSString *)title value:(NSTextField *)value {
+    NSTextField *l = [NSTextField labelWithString:title];
+    l.font = [NSFont systemFontOfSize:12];
+    l.textColor = [NSColor secondaryLabelColor];
+    [l.widthAnchor constraintEqualToConstant:40].active = YES;
+    NSStackView *row = [NSStackView stackViewWithViews:@[l, value]];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.spacing = 8;
+    return row;
+}
+/* 每秒刷新「投屏时长」; 顺带把"握手了却一直没投屏"的过期状态收掉 */
+- (void)connTick:(NSTimer *)t {
+    if (!gClientInfo) return;
+    if ([gClientInfo expirePendingIfOlderThan:60]) {
+        AppendLog([NSString stringWithFormat:@"[%@] 客户端握手后未开始投屏，连接状态已重置", NowStamp()]);
+    }
+    if (gClientInfo.state == AMClientStateActive && gConnDur)
+        gConnDur.stringValue = [gClientInfo durationText] ?: @"—";
+    RefreshClientUI();
+}
+
 - (NSButton *)switchBox:(NSString *)title on:(BOOL)on {
     NSButton *b = [[NSButton alloc] init];
     b.buttonType = NSButtonTypeSwitch;
@@ -766,7 +957,9 @@ static void ShowMainWindow(void) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
-        AppDelegate *del = [[AppDelegate alloc] init];
+        // NSApplication.delegate 是弱引用, 用静态变量兜住生命周期, 防止 delegate 被提前释放。
+        static AppDelegate *del = nil;
+        if (!del) del = [[AppDelegate alloc] init];
         app.delegate = del;
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         [app run];
