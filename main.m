@@ -654,9 +654,12 @@ static void ShowMainWindow(void) {
     [optStack addArrangedSubview:scrRow];
 
     /* 分辨率 / 帧率 / 编码 / 音画同步: 改完需点一次「停止/启动投屏服务」才生效 */
-    gResPop = [self popupWithTitles:@[@"自动（由发送端协商）", @"1920×1080（1080p，H.264 上限）", @"1280×720（720p，省带宽）",
-                                      @"2560×1440（1440p，需选 HEVC）", @"3840×2160（4K，需选 HEVC，负载高）"]
-                             values:@[@"", @"1920x1080", @"1280x720", @"2560x1440", @"3840x2160"]
+    gResPop = [self popupWithTitles:@[@"自动（由发送端协商）", @"1920×1080（1080p，H.264 上限）",
+                                      @"1470×956（缩放原生 1:1，H.264 即可）", @"1440×900（16:10，与屏逻辑 1:1，H.264 即可）",
+                                      @"1280×720（720p，省带宽）",
+                                      @"2560×1440（1440p，需选 HEVC）", @"2560×1600（1600p，16:10，需选 HEVC）",
+                                      @"3840×2160（4K，需选 HEVC，负载高）"]
+                             values:@[@"", @"1920x1080", @"1470x956", @"1440x900", @"1280x720", @"2560x1440", @"2560x1600", @"3840x2160"]
                            selected:1];
     [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"请求分辨率："], gResPop]]];
 
@@ -671,7 +674,7 @@ static void ShowMainWindow(void) {
     [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"视频编码："], gCodecPop]]];
 
     /* v1.4.0: 画质上限由发送端决定的事实要讲清楚, 免得用户在接收端选项里白找 */
-    NSTextField *qualityTip = [self labelOf:@"提示：iPhone/iPad 用 H.264 镜像最高约 1080p；想更清晰选「HEVC + 1440p/4K」"
+    NSTextField *qualityTip = [self labelOf:@"提示：iPhone/iPad 用 H.264 镜像最高约 1080p；想更清晰选「HEVC + 1440p/1600p/4K」"
                                      @"（较新设备才会响应），并尽量用有线或 5GHz Wi-Fi。改完点一次「停止/启动投屏服务」。"];
     qualityTip.font = [NSFont systemFontOfSize:11];
     qualityTip.textColor = NSColor.secondaryLabelColor;

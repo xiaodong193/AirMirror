@@ -207,6 +207,12 @@ ditto "$APP" "$STAGE/AirMirror-Monterey.app"
 cp "$ROOT/README-Monterey.md" "$STAGE/README-Monterey.md"
 mkdir -p "$STAGE/docs"
 cp "$ROOT/docs/BUILD-NOTES.md" "$STAGE/docs/BUILD-NOTES.md"
+# v1.4.2: README 里的实拍证据图引用 docs/screenshots/*.png, 打包时一并带上,
+# 否则解压后 README 的图片链接全是死链。
+if [ -d "$ROOT/docs/screenshots" ]; then
+  mkdir -p "$STAGE/docs/screenshots"
+  cp "$ROOT/docs/screenshots/"*.png "$STAGE/docs/screenshots/"
+fi
 cp "$ROOT/main.m" "$STAGE/source/AirMirror-main.m"
 cp "$ROOT/clientinfo.h" "$STAGE/source/AirMirror-clientinfo.h"
 cp "$ROOT/clientinfo.m" "$STAGE/source/AirMirror-clientinfo.m"
