@@ -39,16 +39,28 @@ Gatekeeper 会拦截直接双击；右键开过一次后就能正常双击）。
 
 ## 显示 / 画质 / 延迟 选项
 
-主窗口上有六个开关，**改完需要点一次「停止投屏服务 / 启动投屏服务」才生效**：
+主窗口上是 **6 个下拉框 + 5 个开关**，**改完需要点一次「停止投屏服务 / 启动投屏服务」才生效**：
+
+**下拉框**
+
+| 下拉框 | 默认 | 作用 |
+| --- | --- | --- |
+| 画面适配 | macOS 原生全屏 | 四档：原生全屏 / 铺满工作区 / 按原分辨率 1:1 / 拉伸铺满（UxPlay 自带的 `-fs` 在 macOS 上无效，全屏是本项目自己在 `renderers/macos_window.m` 里实现的） |
+| 投屏屏幕 | 跟随窗口所在屏 | 多显示器时指定投到哪一块屏 |
+| 请求分辨率 | 1920×1080 | 向发送端上报的显示能力；H.264 镜像上限约 1080p，更高分辨率需配合 HEVC |
+| 请求帧率 | 60 帧 | 4K 建议降到 30，负载小得多 |
+| 视频编码 | H.264 | 选 H.265 / HEVC 同带宽更清晰，且是 >1080p 的前提 |
+| 音画同步 | 最低延迟（关闭时钟同步） | 标准同步（0 秒）/ 偏稳（0.1 秒）/ 最稳（0.2 秒）；引擎侧 `-vsync` 的单位是毫秒，外壳负责换算 |
+
+**开关**
 
 | 开关 | 默认 | 作用 |
 | --- | --- | --- |
-| 投屏窗口全屏 | 开 | 投屏画面自动铺满屏幕工作区（UxPlay 自带的 `-fs` 在 macOS 上无效，本项目自己实现） |
 | 画质增强（全色域 sRGB） | 开 | macOS 默认按 limited range(16-235) 显示，画面发灰；打开后按 0-255 全色域显示 |
-| 允许 60 帧（画面更跟手） | 开 | 引擎默认只允许 30 帧 |
-| 硬件解码（VideoToolbox） | 开 | 硬件解码 H.264/HEVC，CPU 占用与延迟都更低 |
-| 最低延迟（关闭时钟同步） | 关 | 延迟再降一点，画面可能出现轻微抖动 |
+| 硬件解码（VideoToolbox, 延迟更低） | 开 | 硬件解码 H.264/HEVC，CPU 占用与延迟都更低 |
 | 高质量缩放（lanczos 预缩放至屏幕像素） | 关 | 全屏放大时先按屏幕像素做 lanczos 预缩放，比窗口双线性放大更锐利；CPU 更高，老机器 60fps 源可能掉帧（实测见 docs/BUILD-NOTES.md 第 22 节） |
+| 连接需要 PIN 码（`-pin`） | 关 | 发送端连接时需要 4 位 PIN，窗口上会大字显示 |
+| AWDL 点对点直连（`-p2p`，自动带 PIN） | 关 | 走 AWDL 直连；需系统「隔空播放接收器」已开启，否则自动退回普通 Wi-Fi 投屏 |
 
 细节与踩坑记录见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md) 第 9 节。
 
@@ -96,13 +108,35 @@ GStreamer 冷注册表 + 默认 fork 会把进程卡死、uxplay 参数与端口
 ~~~
 main.m                     Objective-C 外壳（Monterey 版用的就是它）
 main.swift                 Swift 外壳（arm64 旧版）
+lifecycle.h / lifecycle.m   引擎生命周期策略（纯 Foundation，可单测）
+clientinfo.h / clientinfo.m 连接信息解析（纯 Foundation，可单测）
 build.sh                    arm64 版构建脚本
 build-monterey.sh           Intel / Monterey 自包含版构建脚本
 Info.plist                  App 配置
 docs/BUILD-NOTES.md         构建踩坑与实测记录
+tools/selftest-clientinfo.m 连接信息解析自测（40 项）
+tools/selftest-lifecycle.m  引擎生命周期自测（28 项，含 v1.4.2 旧实现的 A/B 对照）
 tools/relink-engine.sh       引擎重链改写脚本(带失败即中止的校验闸门)
 engine/FDH2-UxPlay-566f346/ UxPlay 引擎源码快照（GPLv3）
 ~~~
+
+## 自测
+
+外壳里有两块纯逻辑可以脱离界面单测，改完先跑它们：
+
+```
+# 连接信息解析（40 项）
+clang -fobjc-arc -framework Foundation -I. clientinfo.m tools/selftest-clientinfo.m -o /tmp/am-selftest
+/tmp/am-selftest
+
+# 引擎生命周期策略（28 项，含 v1.4.2 旧实现的 A/B 对照，约 9 秒）
+clang -fobjc-arc -framework Foundation -I. lifecycle.m tools/selftest-lifecycle.m -o /tmp/am-lifecycle
+/tmp/am-lifecycle
+```
+
+两个自测失败时退出码非 0，可直接接进 CI。
+
+---
 
 ## 已验证 / 未验证
 
@@ -112,12 +146,24 @@ engine/FDH2-UxPlay-566f346/ UxPlay 引擎源码快照（GPLv3）
 - mDNS `_airplay._tcp` 广播出 `AirMirror@Mac`，**广播端口与实际监听端口一致**；
 - 投屏窗口在屏幕上可见；
 - zip 全新解压后二进制 sha256 与磁盘产物一致，`unzip -t` 无错误；
-- 引擎二进制为 `Mach-O 64-bit executable x86_64`、`minos 12.0`。
+- 引擎二进制为 `Mach-O 64-bit executable x86_64`、`minos 12.0`；
+- 外壳两块纯逻辑的自测全绿：连接信息解析 40/40、引擎生命周期策略 28/28
+  （后者每条缺陷都带 v1.4.2 旧实现的 A/B 对照，见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md) 第 23 节）。
+
+**已实测通过**（真实设备：Intel Mac / macOS 12.7.6 接收端 + MacBook Air 发送端。
+以下为 v1.4.1 / v1.4.2 两轮的实测记录，**本轮未重新验证**，原始数据见
+[README-Monterey.md](README-Monterey.md) 与 [docs/screenshots/](docs/screenshots/)）：
+
+- **投屏画面链路已端到端跑通**（收流 → 解码 → 显示）：v1.4.1 / v1.4.2 的实拍帧在
+  [docs/screenshots/](docs/screenshots/)（2880×1800 物理像素 = 1440×900 逻辑像素，2× Retina），
+  引擎参数与协商结果逐条记录在 [README-Monterey.md](README-Monterey.md) 开头；
+- macOS 原生全屏（独立 Space）确认可用；
+- 全色域 sRGB 生效（最亮像素 255）；同源 5 次采样延迟中位 ~44 ms。
 
 **尚未验证**：
 
-- 真实 Intel + macOS 12.7.6 机器上的运行；
-- **真正的投屏画面链路（收流 → 解码 → 显示）从未端到端跑过**，需要真实发送端设备验证。
+- 长时间连续投屏、多轮「停止 / 重启」交替等组合工况下的稳定性；
+- Apple 生态之外的发送端（Windows / Android 端 App）。
 
 ## 许可
 

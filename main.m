@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <net/if.h>
 #import "clientinfo.h"
+#import "lifecycle.h"
 #include <sys/socket.h>
 
 static NSString *NowStamp(void) {
@@ -103,7 +104,7 @@ static NSString *NetworkSummary(void) {
 @property (nonatomic) NSInteger frameRate;        /* -fps 30/60 */
 @property (nonatomic) BOOL h265;                  /* -h265      请求 H.265(HEVC) */
 @property (nonatomic) BOOL prescale;              /* AM_PRESCALE=1 高质量缩放(lanczos 预缩放至屏幕像素) */
-@property (nonatomic, copy) NSString *vsync;      /* -vsync no/0/100/200; nil=不传(引擎默认同步) */
+@property (nonatomic, copy) NSString *vsync;      /* 界面上的秒值; 引擎侧 -vsync 单位=毫秒; nil=不传 */
 @property (nonatomic) BOOL pin;                   /* -pin       连接需要 4 位 PIN */
 @property (nonatomic) BOOL p2p;                   /* -p2p       AWDL 点对点(自动带 PIN) */
 @end
@@ -130,18 +131,20 @@ static NSString *NetworkSummary(void) {
 
 @interface EngineRunner : NSObject
 @property (nonatomic, copy) NSString *binaryPath;
-@property (nonatomic, strong) NSTask *task;
-/* 引擎 stdout 的字节缓冲: 攒够整行再解码 */
-@property (nonatomic, strong) NSMutableData *pendingData;
+/* 当前引擎进程的归属: 旧进程晚退出不许动当前进程 */
+@property (nonatomic, strong) AMEngineHandle *handle;
+/* 引擎 stdout 的切行缓冲: 每轮启动一个独立实例, 攒够整行再解码 */
+@property (nonatomic, strong) AMEngineLogBuffer *logBuffer;
 @property (nonatomic, copy) void (^onLog)(NSString *);
-@property (nonatomic, copy) void (^onExit)(int);
+/* onExit(code, isCurrent): isCurrent=NO 表示这是上一轮引擎进程的退出 */
+@property (nonatomic, copy) void (^onExit)(int, BOOL);
 - (BOOL)isRunning;
 - (BOOL)startWithOptions:(EngineOptions *)opt;
 - (void)stop;
 @end
 
 @implementation EngineRunner
-- (BOOL)isRunning { return self.task != nil && self.task.isRunning; }
+- (BOOL)isRunning { return self.handle.isRunning; }
 
 - (BOOL)startWithOptions:(EngineOptions *)opt {
     if (self.isRunning) return NO;
@@ -195,7 +198,12 @@ static NSString *NetworkSummary(void) {
     if (opt.pin || opt.p2p) [args addObject:@"-pin"];
     if (opt.p2p) [args addObject:@"-p2p"];
     if (opt.vsync.length) {
-        [args addObjectsFromArray:@[@"-vsync", opt.vsync]];
+        /* 界面上是「秒」(0.1 秒 / 0.2 秒), 引擎的 -vsync 单位是「毫秒」
+           (引擎帮助原文 "x is optional audio delay: millisecs"; 运行期实测
+            -vsync 1000 被引擎以 "must be smaller than +/- 1000 millisecs" 拒绝)。
+           不换算的话,「偏稳 / 最稳」两档实际只偏移 0.1 / 0.2 毫秒, 等于没生效。 */
+        NSString *vsyncArg = AMVsyncEngineArg(opt.vsync);
+        if (vsyncArg.length) [args addObjectsFromArray:@[@"-vsync", vsyncArg]];
         /* 最低延迟档: 把上报给发送端的音频缓冲从 0.25s 降到 0.15s(实验性) */
         if ([opt.vsync isEqualToString:@"no"])
             [args addObjectsFromArray:@[@"-al", @"0.15"]];
@@ -239,15 +247,20 @@ static NSString *NetworkSummary(void) {
     t.environment = env;
     NSPipe *pipe = [NSPipe pipe];
     t.standardOutput = pipe; t.standardError = pipe;
-    /* 每次启动引擎都重置字节缓冲, 免得上一轮剩的半行粘到这一轮第一行上 */
-    self.pendingData = [NSMutableData data];
+    /* 每次启动引擎都换一个独立的切行缓冲: 上一轮引擎残留的半行不能粘到这一轮第一行上,
+       上一轮管道的回调也不能把字节写进这一轮的缓冲(跨会话串扰)。 */
+    AMEngineLogBuffer *sessionBuf = [[AMEngineLogBuffer alloc] init];
+    self.logBuffer = sessionBuf;
+    if (!self.handle) self.handle = [[AMEngineHandle alloc] init];
     __weak typeof(self) wself = self;
     t.terminationHandler = ^(NSTask *task) {
         __strong typeof(wself) s = wself;
         if (!s) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            s.task = nil;
-            if (s.onExit) s.onExit(task.terminationStatus);
+            /* 只有「当前那个引擎」的退出才允许清引用:
+               上一轮引擎晚退出时会把当前引擎的引用清成 nil(v1.4.2 的 bug)。 */
+            BOOL isCurrent = [s.handle handleExitOfTask:task status:task.terminationStatus];
+            if (s.onExit) s.onExit(task.terminationStatus, isCurrent);
         });
     };
     [[pipe fileHandleForReading] setReadabilityHandler:^(NSFileHandle *h) {
@@ -258,44 +271,40 @@ static NSString *NetworkSummary(void) {
              1) 一次读取不等于一行, 逐块解码会把半行丢掉;
              2) UTF-8 汉字可能被拆在两块之间, 逐块解码会整块变 nil(日志里汉字消失)。
            所以这里只解码「到最后一个换行为止」的完整片段, 剩下的半行留到下次。 */
-        if (!s.pendingData) s.pendingData = [NSMutableData data];
-        [s.pendingData appendData:dd];
-        const uint8_t *bytes = (const uint8_t *)s.pendingData.bytes;
-        NSUInteger len = s.pendingData.length;
-        NSUInteger cut = NSNotFound;
-        for (NSUInteger i = len; i > 0; i--) {
-            if (bytes[i - 1] == '\n') { cut = i - 1; break; }
-        }
-        if (cut == NSNotFound) return;          /* 还没攒够一行 */
-        NSData *complete = [s.pendingData subdataWithRange:NSMakeRange(0, cut + 1)];
-        [s.pendingData replaceBytesInRange:NSMakeRange(0, cut + 1) withBytes:NULL length:0];
-        NSString *text = [[NSString alloc] initWithData:complete encoding:NSUTF8StringEncoding];
-        if (!text) text = [[NSString alloc] initWithData:complete encoding:NSISOLatin1StringEncoding];
-        if (!text) return;
+        /* 缓冲是「本次启动」独有的对象, 上一轮管道回调写不进这一轮 */
+        [sessionBuf appendData:dd];
+        NSString *text = [sessionBuf takeCompleteText];
+        if (!text) return;                      /* 还没攒够一行 */
         if (s.onLog) dispatch_async(dispatch_get_main_queue(), ^{ s.onLog(text); });
     }];
     @try { [t launch]; } @catch (NSException *e) {
         if (self.onLog) self.onLog([NSString stringWithFormat:@"[%@] 引擎启动失败: %@", NowStamp(), e.reason]);
         return NO;
     }
-    self.task = t;
+    [self.handle adoptTask:t];
     if (self.onLog) self.onLog([NSString stringWithFormat:@"[%@] 引擎已启动: %@ %@", NowStamp(), self.binaryPath, [args componentsJoinedByString:@" "]]);
     return YES;
 }
 
 - (void)stop {
-    if (!self.task || !self.task.isRunning) { self.task = nil; return; }
-    [self.task interrupt];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (self.task && self.task.isRunning) [self.task terminate];
-    });
+    NSTask *t = self.handle.currentTask;
+    if (!t || !t.isRunning) {
+        /* 进程已经不在了, 但它的退出回调可能还没轮到主线程执行:
+           这时**不能**把引用抢过来清掉 —— 退出回调会以为「这不是当前引擎」,
+           界面状态就不会被复位。让退出回调自己收尾。 */
+        return;
+    }
+    /* 立刻 SIGINT(引擎优雅退出), 3 秒后仍未退出才 SIGTERM;
+       3 秒后被处理的是「当初这一个进程」, 不是「当前那个 task」——
+       用户在这 3 秒内重新启动服务时, 旧的延迟任务不会把新引擎打死。 */
+    AMEngineRequestStop(t);
 }
 @end
 
 static EngineRunner *gEngine = nil;
-/* 服务是否应当运行(用于引擎异常退出后自动拉起) */
-static BOOL gServiceShouldRun = NO;
-static int gEngineRestartCount = 0;
+/* 引擎生命周期策略: 决定异常退出后要不要自动拉起、拉起几次。
+   计数只在用户主动启动时清零; 用户停止后一律不再拉起。 */
+static AMRestartPolicy *gRestartPolicy = nil;
 static NSTextField *gStatusDot, *gStatusText, *gNameField;
 static NSTextView *gLogView;
 static NSButton *gStartButton;
@@ -458,7 +467,11 @@ static NSString *ToggleTitle(void) { return gEngine.isRunning ? @"停止投屏�
 
 static void RefreshStatusItem(void) { gToggleItem.title = ToggleTitle(); }
 
-static void StartEngine(void) {
+static void StartEngine(BOOL userInitiated) {
+    /* 重启计数只在「用户主动启动」时清零;
+       自动拉起不再清零, 否则「第 n/5 次」永远停在 1/5, 崩溃循环永不收敛。 */
+    if (!gRestartPolicy) gRestartPolicy = [[AMRestartPolicy alloc] init];
+    if (userInitiated) [gRestartPolicy noteUserStart];
     /* 每次(重)启动都清掉上一次的 PIN, 避免旧 PIN 一直挂在界面上误导人 */
     [[NSFileManager defaultManager] removeItemAtPath:AMEngineLogPath error:nil];
     if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
@@ -476,7 +489,12 @@ static void StartEngine(void) {
         ScanForPin(l);
         ScanForClientInfo(l);
     };
-    gEngine.onExit = ^(int code) {
+    gEngine.onExit = ^(int code, BOOL isCurrent) {
+        if (!isCurrent) {
+            /* 上一轮引擎进程的退出: 与当前引擎无关, 不动界面也不触发自动拉起 */
+            AppendLog([NSString stringWithFormat:@"[%@] 上一轮引擎进程已退出（退出码 %d），忽略", NowStamp(), code]);
+            return;
+        }
         AppendLog([NSString stringWithFormat:@"[%@] 引擎已退出（退出码 %d）", NowStamp(), code]);
         if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
         gServiceRunning = NO;
@@ -486,17 +504,25 @@ static void StartEngine(void) {
         gStartButton.title = @"启动投屏服务";
         RefreshStatusItem();
         /* 已知 GStreamer 在停止投屏、销毁视频窗口时可能让 uxplay 异常退出。
-           这里兜底: 自动把引擎拉起来, 用户无感; 连续失败 5 次后停止并提示。 */
-        if (gServiceShouldRun && code != 0) {
-            int n = ++gEngineRestartCount;
-            if (n <= 5) {
-                AppendLog([NSString stringWithFormat:@"[%@] 2 秒后自动重启引擎（第 %d/5 次）", NowStamp(), n]);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                    if (gServiceShouldRun && !gEngine.isRunning) StartEngine();
-                });
-            } else {
-                AppendLog(@"[--:--:--] 引擎连续异常退出 5 次，已停止自动重启，请查看运行日志");
-            }
+           这里兜底: 自动把引擎拉起来, 用户无感; 连续失败 5 次后停止并提示。
+           判定全部交给 AMRestartPolicy:
+             · 用户已停止  -> 一律不拉起(v1.4.2 的 bug: 停止后引擎被杀仍会被拉起来);
+             · 正常退出(0) -> 不拉起;
+             · 异常退出    -> 拉起, 但最多 5 次。 */
+        if (!gRestartPolicy.wantsRunning) {
+            AppendLog([NSString stringWithFormat:@"[%@] 服务已停止, 不再自动拉起引擎", NowStamp()]);
+        } else if (code == 0) {
+            AppendLog([NSString stringWithFormat:@"[%@] 引擎正常退出, 不再自动拉起", NowStamp()]);
+        } else if ([gRestartPolicy shouldRestartAfterExitCode:code]) {
+            int n = gRestartPolicy.restartCount;
+            AppendLog([NSString stringWithFormat:@"[%@] 2 秒后自动重启引擎（第 %d/%d 次）",
+                       NowStamp(), n, gRestartPolicy.maxRestarts]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (gRestartPolicy.wantsRunning && !gEngine.isRunning) StartEngine(NO);
+            });
+        } else {
+            AppendLog([NSString stringWithFormat:@"[%@] 引擎连续异常退出 %d 次，已停止自动重启，请查看运行日志",
+                       NowStamp(), gRestartPolicy.maxRestarts]);
         }
     };
     NSString *name = [gNameField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -529,8 +555,6 @@ static void StartEngine(void) {
     if (opt.p2p) opt.pin = YES;  /* AWDL 必须带 PIN */
     BOOL ok = [gEngine startWithOptions:opt];
     if (ok) {
-        gServiceShouldRun = YES;
-        gEngineRestartCount = 0;
         gServiceRunning = YES;
         [gClientInfo reset];
         RefreshClientUI();
@@ -542,6 +566,11 @@ static void StartEngine(void) {
 }
 
 static void StopEngine(void) {
+    /* 用户主动停止: 之后引擎再异常退出也不自动拉起
+       (v1.4.2 的 bug: StopEngine 从不清「服务应该运行」标志,
+        引擎被信号杀死时退出码非 0, 会把服务又拉起来)。 */
+    if (!gRestartPolicy) gRestartPolicy = [[AMRestartPolicy alloc] init];
+    [gRestartPolicy noteUserStop];
     [gEngine stop];
     if (gPinLabel) { gPinLabel.stringValue = @""; gPinLabel.hidden = YES; }
     gServiceRunning = NO;
@@ -680,7 +709,7 @@ static void ShowMainWindow(void) {
     qualityTip.textColor = NSColor.secondaryLabelColor;
     [optStack addArrangedSubview:qualityTip];
 
-    /* -vsync 的数值按"秒"解析(0.1 = 100ms 音频偏移), 不是毫秒 */
+    /* 界面上是「秒」, 引擎的 -vsync 参数单位是「毫秒」, 由 AMVsyncEngineArg 换算后传入 */
     gVsyncPop = [self popupWithTitles:@[@"最低延迟（关闭时钟同步，可能轻微抖动）",
                                         @"标准同步（音频偏移 0 秒）",
                                         @"偏稳（音频偏移 0.1 秒）",
@@ -784,7 +813,7 @@ static void ShowMainWindow(void) {
     [gWindow makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 
-    if (ResolveEnginePath()) StartEngine();
+    if (ResolveEnginePath()) StartEngine(YES);
     else {
         SetStatus(NSColor.systemRedColor, @"未找到 UxPlay 引擎");
         AppendLog([NSString stringWithFormat:@"[%@] 未找到 UxPlay 引擎", NowStamp()]);
@@ -794,6 +823,9 @@ static void ShowMainWindow(void) {
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)f { if (!f) ShowMainWindow(); return YES; }
 - (void)applicationWillTerminate:(NSNotification *)n {
     [gConnTimer invalidate]; gConnTimer = nil;
+    /* 退出 App 时同样清标志: 退出流程里若引擎以非 0 码退出, 不该再触发自动拉起 */
+    if (!gRestartPolicy) gRestartPolicy = [[AMRestartPolicy alloc] init];
+    [gRestartPolicy noteUserStop];
     if (gEngine) [gEngine stop];
 }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
@@ -966,7 +998,7 @@ static void ShowMainWindow(void) {
 }
 - (void)standardAboutPanel:(id)sender { [self showAbout]; }
 
-- (void)toggleEngine { gEngine.isRunning ? StopEngine() : StartEngine(); }
+- (void)toggleEngine { gEngine.isRunning ? StopEngine() : StartEngine(YES); }
 - (void)showMain { ShowMainWindow(); }
 @end
 

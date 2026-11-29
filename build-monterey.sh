@@ -165,7 +165,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 clang -arch $ARCH -mmacosx-version-min=$MINOS -fobjc-arc \
   -I"$ROOT" -framework Cocoa -framework CoreWLAN \
-  "$ROOT/main.m" "$ROOT/clientinfo.m" -o "$APP/Contents/MacOS/AirMirror"
+  "$ROOT/main.m" "$ROOT/clientinfo.m" "$ROOT/lifecycle.m" -o "$APP/Contents/MacOS/AirMirror"
 cp "$BUILD/uxplay" "$APP/Contents/MacOS/uxplay"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 printf "APPL????" > "$APP/Contents/PkgInfo"
@@ -216,6 +216,8 @@ fi
 cp "$ROOT/main.m" "$STAGE/source/AirMirror-main.m"
 cp "$ROOT/clientinfo.h" "$STAGE/source/AirMirror-clientinfo.h"
 cp "$ROOT/clientinfo.m" "$STAGE/source/AirMirror-clientinfo.m"
+cp "$ROOT/lifecycle.h" "$STAGE/source/AirMirror-lifecycle.h"
+cp "$ROOT/lifecycle.m" "$STAGE/source/AirMirror-lifecycle.m"
 cp "$ROOT/Info.plist" "$STAGE/source/AirMirror-Info.plist"
 cp "$ROOT/engine/FDH2-UxPlay-566f346/LICENSE" "$STAGE/source/LICENSE"
 mkdir -p "$STAGE/source/UxPlay-1.74"

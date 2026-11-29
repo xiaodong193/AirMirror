@@ -566,4 +566,99 @@ A=修复前二进制+预缩放开；B=修复版二进制+预缩放关（对照�
    - fill 模式 am_full_ok 降级未单独专项测试（C 轮 fullscreen 路径观察到
      find_video_window r=2 降级 + toggleFullScreen + confirmed，行为符合设计）。
 
+## 23. 外壳生命周期的六处修复（2026-11-29）
 
+这一轮把「引擎进程生命周期」从 AppKit 回调里抽成纯逻辑（`lifecycle.{h,m}`），
+每一条都有 **A/B 实跑证据**：同一个场景、同一组参数，一边跑 v1.4.2 的旧实现，
+一边跑修好的实现。旧实现那一侧的断言必须成立 —— 否则说明测试根本没在复现原缺陷。
+
+自测：```
+clang -fobjc-arc -framework Foundation -I. lifecycle.m tools/selftest-lifecycle.m -o /tmp/am-lifecycle
+/tmp/am-lifecycle
+```
+（28 项全通过，约 9 秒；其中两轮要真的等 3 秒后的延迟任务）
+
+| # | 缺陷 | 现象 | 修复 |
+| --- | --- | --- | --- |
+| D1 | 停止后被自动拉起 | `StopEngine` 从不清「服务应该运行」标志；引擎被信号杀死时退出码非 0 → 2 秒后自动重启，用户点了停止还会复活 | 重启判定收进 `AMRestartPolicy`，用户停止 / App 退出即 `noteUserStop` |
+| D2 | 重启计数每次归零 | `StartEngine` 成功分支无条件 `gEngineRestartCount = 0`，自动拉起也走同一条路径 → 「第 n/5 次」永远停在 1/5，崩溃循环不收敛 | 计数只在「用户主动启动」时清零，自动拉起不清零 |
+| D3 | 停旧进程误杀新引擎 | `EngineRunner.stop` 的 `dispatch_after` 3 秒后读的是可变 `self.task`；用户在 3 秒内重启服务，旧延迟任务把新引擎 SIGTERM 掉 | `AMEngineRequestStop` 捕获「当初这一个进程」 |
+| D4 | `-vsync` 单位差 1000 倍 | 界面标「0.1 秒 / 0.2 秒」，引擎按**毫秒**解析 → 实际只偏移 0.1 / 0.2 毫秒，「偏稳 / 最稳」两档等于没生效 | `AMVsyncEngineArg` 把秒换算成毫秒（0.1 秒 → 100） |
+| D5 | 引擎日志跨会话串扰 | stdout 缓冲挂在 runner 上复用，上一轮的半行会粘到这一轮第一行 | 每轮启动一个独立 `AMEngineLogBuffer` |
+| D7 | 旧进程晚退出清空新进程引用 | `terminationHandler` 无条件 `self.task = nil`；上一轮引擎晚退出会把当前引擎的引用清掉 → 误判「引擎没在跑」并触发自动拉起 | `AMEngineHandle` 按 task 身份判定 |
+
+### 23.1 引擎 `-vsync` 的单位：运行期实测
+
+引擎帮助原文（`uxplay -h`）：
+
+```
+-vsync [x]Mirror mode: sync audio to video using timestamps (default)
+          x is optional audio delay: millisecs, decimal, can be neg.
+```
+
+边界实测（本机 `engine/build/uxplay`，arm64）：
+
+| 参数 | 结果 |
+| --- | --- |
+| `-vsync 999` | 接受，引擎正常运行 |
+| `-vsync 1000` | 拒绝：`invalid -vsync 1000: requested delays must be smaller than +/- 1000 millisecs` |
+| `-vsync 0.1` | 接受，但只偏移 **0.1 毫秒**（v1.4.2 外壳的传法） |
+
+源码侧对应 `uxplay.cpp`：`int n = (int)(strtof(argv[i+1], &end) * 1000);`（毫秒 → 微秒），
+再 `audio_delay_aac = n * 1000;`（→ 纳秒，直接加在 NTP 时间戳上）。
+所以外壳必须传毫秒：「偏稳 / 最稳」两档要传 `100` / `200`，不是 `0.1` / `0.2`。
+
+### 23.2 踩坑：`NSRunLoop runMode:beforeDate:` 会提前返回
+
+自测要等 3 秒后的延迟任务，最初写成：
+
+```objc
+[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:4.5]];
+```
+
+实测**延迟任务根本没触发**：该 API 处理到任一 source 就会提前返回，
+中途 NSTask 的进程回收 source 先被处理，run loop 立刻退出，3 秒还没到。
+改成切片轮询到截止时间才可靠：
+
+```objc
+NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
+while ([deadline timeIntervalSinceNow] > 0)
+    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+```
+
+### 23.3 这次没有动的三处（实测证明无害）
+
+| 项 | 结论 |
+| --- | --- |
+| `-al 0.15` | 引擎按秒解析（`strtof * SECOND_IN_USECS`），合法 |
+| `CWInterface interfaceWithName:` 废弃告警 | macOS 27 上实测仍可用（en0 → YES），Wi-Fi 判定没失效 |
+| `-fs` 在 macOS 上无效 | 引擎只对 wayland/vaapi/kms/d3d sink 加 fullscreen 属性，不会给 osxvideosink 加，故不会报错；全屏是本项目自己在 `macos_window.m` 里实现的 |
+
+### 23.4 App 级 A/B 实跑（同一台机器、同一份引擎二进制、同一组参数）
+
+对照物：用 `git show HEAD:main.m`（v1.4.2 修复前的外壳）单独编一份二进制，
+装进与修复版同一个 arm64 测试包的副本里；两边跑的是**完全相同**的引擎二进制、
+相同的参数（`-s 1920x1080@60 -fps 60 -srgb -vd vtdec -vs osxvideosink`）、
+相同的操作序列。
+
+| 场景 | 修复前（v1.4.2 外壳） | 修复后 |
+| --- | --- | --- |
+| 连杀引擎 3 次（模拟崩溃循环） | 日志每次都是「第 **1**/5 次」→ 计数永不前进，崩溃循环不收敛 | 「第 1/5 → 第 2/5 → 第 3/5 次」，计数正常前进 |
+| 点「停止投屏服务」后引擎被 SIGKILL（退出码 9） | 日志「2 秒后自动重启引擎（第 1/5 次）」，**引擎复活**（新 pid 35070） | 日志「服务已停止, 不再自动拉起引擎」，**无新引擎** |
+| 停止后 1 秒内点「启动投屏服务」 | 新引擎启动 1 秒后被杀（退出码 0），8 秒后**一个 uxplay 都没有** → 服务彻底停摆 | 新引擎存活（7 秒后仍在跑） |
+| 界面「音画同步」选「偏稳（0.1 秒）」 | 引擎参数是 `-vsync 0.1`（= 0.1 毫秒） | 引擎参数是 `-vsync 100`（= 100 毫秒） |
+| 退出 App | 无残留 uxplay | 无残留 uxplay |
+
+复现「停止后引擎被杀」的手法：先把引擎 `kill -STOP` 冻住，再点「停止投屏服务」，
+再 `kill -9`。这样引擎必然以「被信号杀死」收场（NSTask 的 `terminationStatus` = 信号号，非 0），
+才会走到 v1.4.2 的自动拉起分支；正常点停止时引擎是优雅退出（码 0），两版行为一样，
+看不出差别。
+
+D4 的引擎侧证据（界面选「偏稳」后外壳实际拼出的命令行，取自 App 界面日志）：
+
+```
+[22:35:06] 引擎已启动: .../uxplay -p 54260 -n AirMirror -fs -s 1920x1080@60 -fps 60 -srgb -vd vtdec -vs osxvideosink -vsync 100
+```
+
+同一份外壳在「最低延迟」档拼出的是 `-vsync no -al 0.15`，符合预期。
