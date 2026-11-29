@@ -42,6 +42,41 @@ AirPlay 局域网投屏接收 App。**自包含**，解压双击即用，不需�
 > —— 用修复前的 `main.m` 单独编一份外壳做对照组，同一份引擎二进制、同一组参数。
 > 引擎与协议部分本版未改动。
 >
+> **v1.4.3 真机端到端投屏验证（2026-11-29，xinjieMBP）**
+>
+> 接收端 `xinjie的MacBook Pro`（macOS 12.7.6 / Intel，主机名 `xinjiedeMBP`），
+> 发送端 `daidai193MacBook Air`，装的正是 GitHub Release `v1.4.3` 的资产
+> （外壳二进制 sha256 与发布件逐字节一致：`6e2c0fec…a819e`）。
+>
+> ```
+> 引擎参数: uxplay -p 42621 -n AirMirror -fs -s 1440x900@60 -fps 60 -srgb -vd vtdec -h265 -vs osxvideosink -vsync no -al 0.15
+> 收流:   connection request from daidai193MacBook Air (Mac16,12) with deviceID = E6:2F:42:DE:DE:76
+>         raop_rtp_mirror starting mirroring
+> 解码:   *** codec is h264: geometry is (w,h)=(1440,900) (source)
+> 上屏:   Begin streaming to GStreamer video pipeline
+>         macOS: video window entered native full screen
+> 状态:   mode=fullscreen want_fit=0 src=1440x900 result=1
+> ```
+>
+> 显示环节有个坑：原生全屏在**独立 Space**，SSH 里的 `screencapture` 抓到的
+> 永远是**当前 Space**（实测抓到的是别的 Space 的桌面），所以前几轮一直取不到
+> 投屏画面的像素。改用「窗口层（`GStreamer Video Output`）+ 物理屏层」双层抓取后，
+> 拿发送端 AirPlay 扩展屏做基准做像素级比对（**不是目视**）：
+>
+> | 比较 | 平均绝对差 | Pearson r |
+> | --- | --- | --- |
+> | 发送端 AirPlay 扩展屏 ↔ 接收端物理屏 | 2.744 / 255 | **0.9935** |
+> | 接收端 GStreamer 窗口 ↔ 接收端物理屏 | 0.106 / 255 | **1.0000** |
+> | 换画面后新旧两帧（活流检验） | 40.557 / 255 | **−0.0856**（完全不同） |
+>
+> 颜色计数也对得上：源图洋红 81504 / 黄 103041 / 青 51285，
+> 接收端窗口 81329 / 103162 / 50889（偏差 ≤ 0.21%，H.264 色度子采样所致）。
+> 实拍图见 [docs/screenshots/](docs/screenshots/) 的 `v143-e2e-*.png`，
+> 取证过程见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md) 第 24 节。
+>
+> 本轮未覆盖：HEVC / 4K 档位（发送端本次仍以 H.264 回包）、长时连续投屏稳定性、
+> Windows / Android 端发送端。
+
 > **v1.4.2：新增 1440×900 档位**
 >
 > 「请求分辨率」下拉新增 **1440×900（16:10，与屏逻辑 1:1，H.264 即可）**（value `1440x900`），

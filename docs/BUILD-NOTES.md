@@ -662,3 +662,119 @@ D4 的引擎侧证据（界面选「偏稳」后外壳实际拼出的命令行�
 ```
 
 同一份外壳在「最低延迟」档拼出的是 `-vsync no -al 0.15`，符合预期。
+
+## 24. v1.4.3 真机端到端投屏验证（xinjieMBP，2026-11-29）
+
+本节记录 v1.4.3 发布后的一次**真机端到端投屏验证**（收流 → 解码 → 显示），
+目的是补上此前发布说明里「真机画面链路本轮未重新验证」的空白。
+所有结论都来自运行期日志与像素级比对，**没有一条是看代码推出来的**。
+
+### 24.1 验证对象与环境
+
+| 项 | 值（均为实测读取） |
+| --- | --- |
+| 接收端 | `scutil --get ComputerName` = `xinjie的MacBook Pro`，主机名 `xinjiedeMBP`，机型 `MacBookPro13,1`，macOS 12.7.6 (21H1320)，Intel |
+| 发送端 | `daidai193MacBook Air`（Mac16,12） |
+| 被验证的包 | GitHub Release `v1.4.3` 资产 `AirMirror-Monterey.zip`（传输后 sha256 与服务端 digest 一致） |
+| 接收端安装位置 | `/Applications/AirMirror-Monterey.app`，`CFBundleShortVersionString` = `1.4.3` |
+| 外壳二进制 sha256 | `6e2c0fecd05d63d3fbb44e86a3699e3f0cb6c075d1c47abef2dc118ef71a819e`（与发布资产内二进制逐字节一致） |
+| 旧版留存 | `/Applications/AirMirror-Monterey-1.4.2.app.bak`（回滚用） |
+
+### 24.2 收流与解码（接收端引擎日志原文）
+
+```
+connection request from daidai193MacBook Air (Mac16,12) with deviceID = E6:2F:42:DE:DE:76
+Client identified as User-Agent: AirPlay/980.77.5
+raop_rtp_mirror starting mirroring
+*** codec is h264: geometry is (w,h)=(1440,900) (source); (x,y)=(0,0); (w,h)=(1440,900)
+Begin streaming to GStreamer video pipeline
+macOS: video window entered native full screen
+```
+
+引擎命令行（`ps` 实测）：
+
+```
+uxplay -p 42621 -n AirMirror -fs -s 1440x900@60 -fps 60 -srgb -vd vtdec -h265 -vs osxvideosink -vsync no -al 0.15
+```
+
+状态文件 `/tmp/airmirror-screen-state.txt`：`mode=fullscreen want_fit=0 src=1440x900 result=1`
+窗口时序日志 `/tmp/airmirror-window.log`：
+
+```
+[23:33:34.555] fullscreen: issuing toggleFullScreen
+[23:33:34.910] fullscreen: confirmed fullscreen
+```
+
+注意：界面上「视频编码」选了 H.265（命令行里确实有 `-h265`），但本次发送端仍以
+**H.264** 回包（`codec is h264`）—— 与 README-Monterey 中「HEVC 需要较新的发送端」
+一致。**因此本轮没有验证 HEVC 通路**，不能据此宣称 HEVC 可用。
+
+### 24.3 显示环节：常规截图为什么抓不到
+
+原生全屏落在**独立 Space**，SSH 会话里的 `screencapture` / `CGDisplayCreateImage`
+抓到的始终是**当前 Space**（实测抓到的是另一个 Space 的桌面与壁纸），
+拿不到投屏画面。这也是前几轮「显示环节取不到像素证据」的原因。
+
+改用三层抓取（一次性脚本，未入库）：
+
+- **源侧**：发送端 `screencapture -x -D 2` 抓 AirPlay 扩展显示器
+  （1440×900，即被投出去的那块屏）；
+- **窗口层**：`CGWindowListCreateImage(kCGWindowListOptionIncludingWindow)` 抓
+  owner `AirMirror 投屏接收`、name `GStreamer Video Output` 的窗口（id 7205），
+  尺寸 1440×900 —— 就是解码后送进 sink 的那一帧；
+- **屏幕层**：`CGDisplayCreateImage` 抓接收端物理屏（2880×1800，Retina 2×），
+  投屏窗口占满整屏。
+
+### 24.4 显示环节的像素级证据
+
+测试图（发送端 AirPlay 屏整屏显示，1440×900）：24px 洋红边框 + 四角 160px 黄块 +
+中央青色块 + 黑字。源图用与抓图工具**完全相同**的分类器统计：
+
+| 画面 | 洋红 | 黄 | 青 |
+| --- | --- | --- | --- |
+| 发送端 AirPlay 扩展屏（源，1440×900） | 81504 | 103041 | 51285 |
+| 接收端 GStreamer 窗口（1440×900） | 81329 | 103162 | 50889 |
+| 接收端物理屏（2880×1800，2× 放大） | 325242 | 411880 | 202420 |
+
+颜色计数偏差 ≤ 0.21%（H.264 4:2:0 色度子采样在边框边缘造成的差异）；
+物理屏计数约为窗口计数的 4 倍（2×2 放大），与 Retina 2× 吻合。
+
+像素级比对（Python + numpy，**非目视**）：
+
+| 比较 | 平均绝对差 (0–255) | Pearson r | 最大通道差 < 16 的像素占比 |
+| --- | --- | --- | --- |
+| 源 ↔ 接收端 GStreamer 窗口 | 2.708 | 0.9935 | 88.50% |
+| 源 ↔ 接收端物理屏 | 2.744 | 0.9935 | 88.57% |
+| 接收端窗口 ↔ 接收端物理屏 | 0.106 | **1.0000** | 100.00% |
+
+第二组会话（不改动发送端画面，正常投一个真实页面）：
+
+| 比较 | 平均绝对差 | Pearson r | <16 占比 |
+| --- | --- | --- | --- |
+| 源 ↔ 接收端 GStreamer 窗口 | 1.488 | 0.9993 | 99.36% |
+| 接收端窗口 ↔ 接收端物理屏 | 0.197 | **1.0000** | 99.99% |
+
+两条**结构断言**（不依赖肉眼判断）：
+
+1. **形状**：接收端画面中心 20%×20% 区域的洋红像素 = **0**，四边 20px 带的洋红
+   像素 = 67776（与源图同值）→ 洋红确实构成一圈边框，而不是随机色块；
+2. **活流**：把发送端画面从「真实网页」换成测试图后，接收端两帧平均绝对差
+   40.557、Pearson r = **−0.0856**（画面完全不同）→ 接收端跟随源实时变化，
+   不是回放旧帧。
+
+**结论**：发送端 AirPlay 扩展屏的像素 == 接收端物理屏幕的像素
+（r = 0.9935，颜色计数一致，换画面即跟随），收流 → 解码 → 显示三段
+全部拿到运行期证据。
+
+证据图（已入库）：`docs/screenshots/v143-e2e-*.png`
+（`compare` = 源 vs 接收端物理屏并排；`absdiff` = 差分图；
+`receiver-physical-screen` = 接收端物理屏原图）。
+
+### 24.5 本轮未覆盖（明确不宣称）
+
+- HEVC / 2560×1600 / 4K 档位（本次发送端仍以 H.264 回包）；
+- 长时间连续投屏、多轮「停止 / 重启」交替的稳定性；
+- Windows / Android 端发送端；
+- 「原生全屏」的整屏目视确认 —— 本轮以「窗口层 + 物理屏层」双向像素比对替代，
+  全屏入口由引擎日志与窗口时序日志（`confirmed fullscreen`）确认。
+

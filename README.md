@@ -151,14 +151,19 @@ clang -fobjc-arc -framework Foundation -I. lifecycle.m tools/selftest-lifecycle.
   （后者每条缺陷都带 v1.4.2 旧实现的 A/B 对照，见 [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md) 第 23 节）。
 
 **已实测通过**（真实设备：Intel Mac / macOS 12.7.6 接收端 + MacBook Air 发送端。
-以下为 v1.4.1 / v1.4.2 两轮的实测记录，**本轮未重新验证**，原始数据见
+**v1.4.3 本轮重新做了端到端验证**，原始数据见
 [README-Monterey.md](README-Monterey.md) 与 [docs/screenshots/](docs/screenshots/)）：
 
-- **投屏画面链路已端到端跑通**（收流 → 解码 → 显示）：v1.4.1 / v1.4.2 的实拍帧在
-  [docs/screenshots/](docs/screenshots/)（2880×1800 物理像素 = 1440×900 逻辑像素，2× Retina），
+- **投屏画面链路端到端跑通**（收流 → 解码 → 显示）：v1.4.3 的实拍帧在
+  [docs/screenshots/](docs/screenshots/) 的 `v143-e2e-*.png`，
   引擎参数与协商结果逐条记录在 [README-Monterey.md](README-Monterey.md) 开头；
-- macOS 原生全屏（独立 Space）确认可用；
-- 全色域 sRGB 生效（最亮像素 255）；同源 5 次采样延迟中位 ~44 ms。
+- **显示环节做了像素级取证**（不是目视）：发送端 AirPlay 扩展屏 ↔ 接收端物理屏
+  Pearson r = **0.9935**、平均绝对差 2.7/255，洋红像素计数 81504 → 81329（偏差 0.21%），
+  且「换画面 → 接收端立即跟随」证明是实时流而非回放旧帧；取证过程见
+  [docs/BUILD-NOTES.md](docs/BUILD-NOTES.md) 第 24 节；
+- macOS 原生全屏（独立 Space）确认可用（窗口时序日志 `confirmed fullscreen`）；
+- 全色域 sRGB 生效（最亮像素 255）；同源 5 次采样延迟中位 ~44 ms
+  —— 这两项是 v1.4.1 / v1.4.2 轮次的记录，本轮未复测。
 
 **尚未验证**：
 
