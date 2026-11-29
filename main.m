@@ -102,6 +102,7 @@ static NSString *NetworkSummary(void) {
 @property (nonatomic, copy) NSString *videoSize;  /* -s wxh[@60] 请求发送端分辨率; nil=引擎默认 */
 @property (nonatomic) NSInteger frameRate;        /* -fps 30/60 */
 @property (nonatomic) BOOL h265;                  /* -h265      请求 H.265(HEVC) */
+@property (nonatomic) BOOL prescale;              /* AM_PRESCALE=1 高质量缩放(lanczos 预缩放至屏幕像素) */
 @property (nonatomic, copy) NSString *vsync;      /* -vsync no/0/100/200; nil=不传(引擎默认同步) */
 @property (nonatomic) BOOL pin;                   /* -pin       连接需要 4 位 PIN */
 @property (nonatomic) BOOL p2p;                   /* -p2p       AWDL 点对点(自动带 PIN) */
@@ -115,9 +116,10 @@ static NSString *NetworkSummary(void) {
         _targetScreen = -1;
         _srgb = YES;
         _hwDecode = YES;
-        _videoSize = @"1920x1080";  /* 引擎默认也是 1080p60, 这里显式请求, 避免落到 4K */
+        _videoSize = @"1920x1080";  /* H.264 镜像的上限就是 ~1080p60; 更高需 HEVC + >1080p 请求 */
         _frameRate = 60;
         _h265 = NO;
+        _prescale = NO;             /* 高质量缩放默认关, 待真机 A/B 实测后再定默认值 */
         _vsync = @"no";             /* 默认最低延迟: 关闭时钟同步 */
         _pin = NO;
         _p2p = NO;
@@ -211,6 +213,8 @@ static NSString *NetworkSummary(void) {
     env[@"AM_STATE_FILE"] = @"/tmp/airmirror-screen-state.txt";
     env[@"AM_VIDEOSINK"] = vsink;
     env[@"AM_TARGET_SCREEN"] = [NSString stringWithFormat:@"%ld", (long)opt.targetScreen];
+    /* v1.4.0 高质量缩放: 管线内 lanczos 预缩放至屏幕设备像素, 取代 sink 的 GL_LINEAR 双线性放大 */
+    env[@"AM_PRESCALE"] = opt.prescale ? @"1" : @"0";
     /* 对照实验: 默认不调整投屏窗口尺寸(反复 setFrame 会让 AppKit 的显示周期
        引用窗口, 视频流断开窗口被释放后就会 EXC_BAD_ACCESS)。确认为安全后再放开。 */
     /* 对照实验结论: 停止投屏时闪退与是否调整窗口无关(不碰窗口也崩),
@@ -296,7 +300,7 @@ static NSTextField *gStatusDot, *gStatusText, *gNameField;
 static NSTextView *gLogView;
 static NSButton *gStartButton;
 static NSPopUpButton *gScreenModePop, *gScreenPop, *gResPop, *gFpsPop, *gCodecPop, *gVsyncPop;
-static NSButton *gSrgbBtn, *gHwDecodeBtn, *gPinBtn, *gP2PBtn;
+static NSButton *gSrgbBtn, *gHwDecodeBtn, *gPrescaleBtn, *gPinBtn, *gP2PBtn;
 static NSTextField *gPinLabel;
 static NSStatusItem *gStatusItem;
 
@@ -508,6 +512,7 @@ static void StartEngine(void) {
     opt.videoSize = ([rv isKindOfClass:[NSString class]] && [(NSString *)rv length]) ? rv : nil;
     opt.frameRate = [gFpsPop.selectedItem.representedObject integerValue] == 30 ? 30 : 60;
     opt.h265 = (gCodecPop.indexOfSelectedItem == 1);
+    opt.prescale = (gPrescaleBtn.state == NSControlStateValueOn);
     id vv = gVsyncPop.selectedItem.representedObject;
     opt.vsync = [vv isKindOfClass:[NSString class]] ? vv : nil;
     opt.pin = (gPinBtn.state == NSControlStateValueOn);
@@ -649,8 +654,8 @@ static void ShowMainWindow(void) {
     [optStack addArrangedSubview:scrRow];
 
     /* 分辨率 / 帧率 / 编码 / 音画同步: 改完需点一次「停止/启动投屏服务」才生效 */
-    gResPop = [self popupWithTitles:@[@"自动（由发送端协商）", @"1920×1080（1080p，推荐）", @"1280×720（720p，省带宽）",
-                                      @"2560×1440（1440p）", @"3840×2160（4K，负载高）"]
+    gResPop = [self popupWithTitles:@[@"自动（由发送端协商）", @"1920×1080（1080p，H.264 上限）", @"1280×720（720p，省带宽）",
+                                      @"2560×1440（1440p，需选 HEVC）", @"3840×2160（4K，需选 HEVC，负载高）"]
                              values:@[@"", @"1920x1080", @"1280x720", @"2560x1440", @"3840x2160"]
                            selected:1];
     [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"请求分辨率："], gResPop]]];
@@ -660,10 +665,17 @@ static void ShowMainWindow(void) {
                            selected:0];
     [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"请求帧率："], gFpsPop]]];
 
-    gCodecPop = [self popupWithTitles:@[@"H.264（兼容性最好，默认）", @"H.265 / HEVC（省带宽，需发送端支持）"]
+    gCodecPop = [self popupWithTitles:@[@"H.264（兼容性最好，镜像上限约 1080p）", @"H.265 / HEVC（同带宽更清晰，>1080p 必须选它）"]
                                values:@[@0, @1]
                              selected:0];
     [optStack addArrangedSubview:[self rowOf:@[[self labelOf:@"视频编码："], gCodecPop]]];
+
+    /* v1.4.0: 画质上限由发送端决定的事实要讲清楚, 免得用户在接收端选项里白找 */
+    NSTextField *qualityTip = [self labelOf:@"提示：iPhone/iPad 用 H.264 镜像最高约 1080p；想更清晰选「HEVC + 1440p/4K」"
+                                     @"（较新设备才会响应），并尽量用有线或 5GHz Wi-Fi。改完点一次「停止/启动投屏服务」。"];
+    qualityTip.font = [NSFont systemFontOfSize:11];
+    qualityTip.textColor = NSColor.secondaryLabelColor;
+    [optStack addArrangedSubview:qualityTip];
 
     /* -vsync 的数值按"秒"解析(0.1 = 100ms 音频偏移), 不是毫秒 */
     gVsyncPop = [self popupWithTitles:@[@"最低延迟（关闭时钟同步，可能轻微抖动）",
@@ -676,11 +688,12 @@ static void ShowMainWindow(void) {
 
     gSrgbBtn = [self switchBox:@"画质增强(全色域 sRGB)" on:YES];
     gHwDecodeBtn = [self switchBox:@"硬件解码(VideoToolbox,延迟更低)" on:YES];
+    gPrescaleBtn = [self switchBox:@"高质量缩放(lanczos 预缩放至屏幕像素, 全屏更锐利, CPU 更高)" on:NO];
     gPinBtn = [self switchBox:@"连接需要 PIN 码（-pin）" on:NO];
     gPinBtn.target = self; gPinBtn.action = @selector(pinChanged:);
     gP2PBtn = [self switchBox:@"AWDL 点对点直连（-p2p，自动带 PIN）" on:NO];
     gP2PBtn.target = self; gP2PBtn.action = @selector(p2pChanged:);
-    for (NSButton *b in @[gSrgbBtn, gHwDecodeBtn, gPinBtn, gP2PBtn]) {
+    for (NSButton *b in @[gSrgbBtn, gHwDecodeBtn, gPrescaleBtn, gPinBtn, gP2PBtn]) {
         [optStack addArrangedSubview:b];
     }
 

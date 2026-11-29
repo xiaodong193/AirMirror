@@ -464,3 +464,105 @@ int macos_prepare_for_teardown(void) {
 int macos_fit_to_source(int src_w, int src_h) {
     return run_on_main_thread(^int { return fit_to_source_on_main_thread(src_w, src_h); });
 }
+
+/* v1.4.0 高质量缩放: 计算 lanczos 预缩放目标(设备像素)。
+ *
+ * 背景: 管线里 videoscale 没有下游 caps 时是空操作(实测), 真正的放大发生在
+ * sink 内部的 GL_LINEAR 双线性插值 —— Retina 全屏下 1080p 被双线性放大 ~2x,
+ * 这是接收端画面发糊的根因。这里按窗口最终落位算出设备像素目标,
+ * 让 lanczos 在管线内完成缩放, sink 只做 1:1 贴图。
+ *
+ * 目标矩形必须与各模式的窗口定位算法完全一致:
+ *   fullscreen —— 原生全屏盖住整块 [scr frame];
+ *   fill/auto  —— 与 fill_screen_on_main_thread 同式: 宽=整屏宽,
+ *                 高= am_full_ok ? 整屏高 : 工作区高(含降级状态);
+ *   stretch    —— 窗口同 fill, 但 sink force-aspect-ratio=FALSE, 目标=整窗(不保比例);
+ *   fit        —— 窗口本身就是源分辨率 1:1, 无需预缩放(返回 0)。
+ *
+ * 已知边界: am_full_ok 的降级发生在首次 fill 尝试之后, 所以真机上第一个会话
+ * 的目标可能按整屏高计算而窗口最终落在工作区高 —— 目标偏大时 sink 做轻微
+ * 缩小(仍优于原始的双线性放大), 下一个会话起 am_full_ok 已收敛, 目标精确一致。
+ *
+ * 返回: 1 = out_w/out_h 有效(偶数); 0 = 跳过(fit 模式 / 已接近 1:1); -1 = 失败 */
+static int prescale_target_on_main_thread(int src_w, int src_h, int *out_w, int *out_h) {
+    @autoreleasepool {
+        if (src_w <= 0 || src_h <= 0) return -1;
+        const char *mode = getenv("AM_SCREEN_MODE");
+        int want_fit = 0, want_stretch = 0, want_fullscreen = 0;
+        if (mode) {
+            if (strcmp(mode, "fit") == 0) want_fit = 1;
+            else if (strcmp(mode, "stretch") == 0) want_stretch = 1;
+            else if (strcmp(mode, "fullscreen") == 0) want_fullscreen = 1;
+        }
+        if (want_fit) return 0;
+
+        /* 屏幕选择: 与 am_target_screen 规则一致。此刻视频窗口通常还没创建,
+           跟随窗口(AM_TARGET_SCREEN=-1)时取主屏 screens[0] —— GStreamer 把窗口建在主屏。
+           不能用 mainScreen: 它是"当前 key window 所在屏", 多屏时可能不是主屏。
+           真机实证(2026-11-29, 双屏含 1920x1080 AirPlay 扩展屏): mainScreen 落到扩展屏,
+           prescale 目标算成 496x1080, 而视频窗口实际建在内建主屏 -> 目标与落位不一致。 */
+        NSScreen *scr = nil;
+        const char *tv = getenv("AM_TARGET_SCREEN");
+        int idx = tv ? atoi(tv) : -1;
+        if (idx >= 0) {
+            NSArray *screens = [NSScreen screens];
+            if (idx < (int)[screens count]) scr = [screens objectAtIndex:idx];
+        }
+        if (!scr) {
+            NSArray *screens = [NSScreen screens];
+            scr = [screens count] ? [screens objectAtIndex:0] : [NSScreen mainScreen];
+        }
+        if (!scr) return -1;
+
+        NSRect full = [scr frame];
+        NSRect vis = [scr visibleFrame];
+        if (NSIsEmptyRect(full) || NSIsEmptyRect(vis)) return -1;
+        CGFloat scale = [scr backingScaleFactor];
+        if (scale <= 0) scale = 1.0;
+
+        NSRect win;
+        if (want_fullscreen) {
+            win = full;
+        } else {
+            /* 与 fill_screen_on_main_thread 的目标矩形完全同式(含 am_full_ok 降级) */
+            CGFloat h = am_full_ok ? full.size.height : vis.size.height;
+            win = NSMakeRect(full.origin.x, full.origin.y + (full.size.height - h),
+                             full.size.width, h);
+        }
+        CGFloat pw = win.size.width * scale;
+        CGFloat ph = win.size.height * scale;
+        if (pw < 16 || ph < 16) return -1;
+
+        CGFloat f = MIN(pw / (CGFloat)src_w, ph / (CGFloat)src_h);
+        if (want_stretch) {
+            /* 拉伸铺满: sink 不保比例, 目标 = 整窗设备像素 */
+            *out_w = ((int)pw) & ~1;
+            *out_h = ((int)ph) & ~1;
+        } else {
+            *out_w = ((int)(src_w * f)) & ~1;
+            *out_h = ((int)(src_h * f)) & ~1;
+            /* 目标与源几乎一致(±2%)时跳过: 缩放没有收益, 白耗 CPU */
+            if (f > 0.98 && f < 1.02) {
+                am_log("prescale_target: skip (scale %.3f near 1:1, src=%dx%d)", f, src_w, src_h);
+                return 0;
+            }
+        }
+        if (*out_w < 16 || *out_h < 16) return -1;
+        am_log("prescale_target: mode=%s src=%dx%d win=%.0fx%.0f@%.1fx -> %dx%d (f=%.3f)",
+               mode ? mode : "(fill)", src_w, src_h, win.size.width, win.size.height,
+               scale, *out_w, *out_h, f);
+        return 1;
+    }
+}
+
+int macos_prescale_target(int src_w, int src_h, int *out_w, int *out_h) {
+    /* run_on_main_thread 只回传 int, 目标尺寸经 __block 变量带出 */
+    __block int ow = 0, oh = 0;
+    int r = run_on_main_thread(^int { return prescale_target_on_main_thread(src_w, src_h, &ow, &oh); });
+    if (r == 1 && ow >= 16 && oh >= 16) {
+        *out_w = ow;
+        *out_h = oh;
+        return 1;
+    }
+    return (r < 0) ? -1 : 0;
+}

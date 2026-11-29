@@ -430,3 +430,140 @@ EXC_BAD_ACCESS (SIGSEGV)  主线程
 2. 根治: 升级到 GStreamer 1.26.11(官方有 1.24 之后 10 个小版本, macOS 修复都在里面),
    换框架后重编引擎再验。
    下载提示: 官方单连接只有 ~0.4MB/分, 用 10 线程 range 分块下载可快 10 倍。
+
+---
+
+## 22. v1.4.0 画质改进: 假 lanczos 修复(AM_PRESCALE 预缩放) + HEVC 协商配方
+
+### 22.1 定位: 管线里的 lanczos 是空操作(实证)
+
+v1.3.x 的 video_renderer 管线里写了 videoscale method=lanczos, 但**下游没有 capsfilter**,
+GStreamer 语义下 videoscale 无目标 caps 时不缩放、原样透传。实证(本机 gst-launch -v):
+
+~~~
+videotestsrc num-buffers=5 ! video/x-raw,width=640,height=360 ! \
+  videoscale method=lanczos ! videoconvert ! fakesink
+# -v 输出: caps 全程 640x360 不变
+
+... ! videoscale method=lanczos ! video/x-raw,width=1280,height=720 ! ...
+# 加了 caps 后 fakesink 才收到 1280x720
+~~~
+
+真正的放大发生在 osxvideosink 的 GstGLView 用 **GL_LINEAR 双线性插值**做纹理 blit
+(cross/src/osxvideo-patched/cocoawindow.m:474)。即旧版全屏放大的清晰度一直是
+bilinear 水平, 此前 README 宣称的 lanczos 属误读。
+
+### 22.2 修复: AM_PRESCALE 动态预缩放(引擎改动)
+
+- video_renderer.c: AM_PRESCALE=1 且非 jpeg 管线时, 在 leaky queue 之后、converter 之前插入
+  "videoscale method=lanczos ! capsfilter name=prescale"; video_renderer_choose_codec_and_size()
+  (管线进 PAUSED 前、已知源实际宽高)用 gst_bin_get_by_name("prescale") **无条件**覆盖 caps
+  ——含 NULL 清空, 防跨会话横竖屏残留旧目标。日志行:
+  "*** prescale: source WxH -> lanczos target WxH"。
+  ("prescale" 不含 h264/h265 子串, 不撞既有元素改名循环。)
+- macos_window.m: 新增 macos_prescale_target()(main-thread 包装), 目标算法与窗口落位逻辑同源:
+  fullscreen=整屏 frame; fill/auto=与 fill_screen 同式(含 am_full_ok 降级)保源比例;
+  stretch=整窗不保比例; fit=跳过(1:1 本就最锐利); 缩放比 ±2% 内跳过; 输出偶数像素;
+  屏幕选择与 am_target_screen 同规则(窗口未建时 -1 → 主屏)。
+- 外壳 main.m: 新增开关「高质量缩放(lanczos 预缩放至屏幕像素, 全屏更锐利, CPU 更高)」,
+  默认关(opt-in), 开启时注入 AM_PRESCALE=1。
+- 插入点选在解码后、色彩转换前(NV12 域), 数据量约为 UYVY/RGB 域的一半。
+- 会话中途旋转不重协商 prescale caps(与既有窗口调整行为一致), 重连生效。
+
+冒烟(arm64, AM_PRESCALE=1 -d): 日志出现 AM_PRESCALE 开启行、管线串含
+videoscale method=lanczos ! capsfilter name=prescale、renderer 正常初始化、端口监听正常。
+
+### 22.3 性能实测(全部实跑, 非静态推断)
+
+方法: gst-launch-1.0, videotestsrc 200 帧 1080p60 NV12 → 2880x1620,
+完整链路 = videoscale lanczos + videoconvert sRGB 双转换 + fakesink sync=false。
+
+| 环境 | 完整链路 | 基线(直通无缩放) |
+|---|---|---|
+| M4 原生 + brew GStreamer 1.28.9 | ~20.2ms/帧(~50fps) | ~2.8ms/帧 |
+| Rosetta x86_64 + 包内框架 1.24.13(实际交付代码) | ~11.5ms/帧(~87fps) | ~3.9ms/帧 |
+
+- 隔离实测: lanczos 单独 ~12.5ms/帧(M4); bilinear 几乎同价;
+  bicubic/spline(method 2/3)反而更慢 ~19.6ms → 保留 lanczos。
+- 方差记录: 首次冷缓存 3.97s, 复测 3 次 2.48-2.54s 为准。
+- 协商证据: fakesink caps 回读 width=2880, height=1620, format=NV12。
+- Rosetta 数据是最接近真机的证据口径; 真实 Intel i5 会再打折扣(估 25-40fps 量级, 未实测)。
+
+### 22.4 发送端上限与 HEVC 配方(外壳文案依据)
+
+- AirServer 官方文档: AirPlay H.264 镜像上限约 1080p60。
+- UxPlay 1.70 发布说明: 较新 Apple 设备在请求分辨率 h>1080 且接收端声明 HEVC 时
+  会发 H.265, 最高 3840x2160; 有线连接优先/可能是硬性要求。
+- 机制: -s wxh@r 写入 /info 的 width/height/refreshRate(uxplay.cpp:3287-3291 → raop.c raop_set_plist)。
+- 据此 v1.4.0 分辨率下拉标注 H.264 上限, 编码下拉标注「>1080p 必须选 HEVC」, 并新增画质提示 label。
+
+### 22.5 不可行项: 锐化插件(留档)
+
+包内 235 插件 strings 扫描、本机 brew GStreamer 1.28.9(279 插件/1542 features)
+gst-inspect 全表 grep -i sharp, 均无 unsharp 等锐化元素 → 放弃, 后续可自建插件。
+
+### 22.6 构建与产物验证(x86_64 Monterey 交付包, BUILD_RC=0)
+
+- uxplay 与 AirMirror 均 Mach-O x86_64; 引擎二进制 strings 含 AM_PRESCALE/prescale;
+  外壳二进制含「高质量缩放」UTF-16LE 文案; Info.plist CFBundleShortVersionString=1.4.0;
+  osxvideosink registry 与连接信息字符串闸门均过; zip ~193MB。
+
+### 22.7 真机未验证清单(需 iPhone/iPad + Monterey Intel i5 实测)
+
+1. HEVC + >1080p 是否被手机实际响应: 看 /tmp/airmirror-engine.log 的
+   "*** codec is h265: geometry ..." 行确认实际分辨率;
+2. Intel i5 上开启高质量缩放的持续帧率与发热;
+3. fill 模式首会话 am_full_ok 降级边界;
+4. 高质量缩放开/关的 A/B 截图对比(同一源、同一窗口大小)。
+
+### 22.8 真机实测（2026-11-29：iPhone → 交付版 x86_64 引擎，M4 MacBook Air + Rosetta）
+
+方法：直接运行交付包内 x86_64 引擎（-s 2560x1440@60 -h265 -vd vtdec -srgb -vs osxvideosink，
+AM_SCREEN_MODE=fullscreen），iPhone「屏幕镜像」直连 AMTest1440@Mac。三轮会话：
+A=修复前二进制+预缩放开；B=修复版二进制+预缩放关（对照）；C=修复版二进制+预缩放开。
+采样：ps 每 5 秒 %CPU；screencapture 截屏；引擎日志与 /tmp/airmirror-window.log。
+截图存 cross/ab-screenshots/（A-旧目标496x1080 / B-预缩放关 / C-修复版预缩放开）。
+
+1) HEVC 协商 3/3 复现 —— ①「发送端真机响应」验证通过：
+   - dns-sd 读 mDNS TXT：features=0x527FFEE6,0x400（bit42 SupportsScreenMultiCodec 置位）；
+   - 三轮引擎日志均为："*** codec is h265: geometry is (w,h)=(662,1440)"；
+   - iPhone 确实响应 HEVC 声明并发来 H.265。发来 662x1440 而非 2560x1440，
+     是发送端按手机屏幕（竖屏）决定的镜像流尺寸，属发送端行为，非接收端限制；
+   - 边界说明：本次仅证明 H.265 协商成功 + 流尺寸由发送端决定；横屏及 1440p/4K 级
+     更大镜像流未在实测中出现，仍属未验证。
+
+2) 多屏 mainScreen bug：真机暴露并已修复 —— ③边界实例：
+   - 测试 Mac 同时连着 1920x1080 的 AirPlay 扩展屏、光标在扩展屏上；
+   - A 轮日志："prescale_target: mode=fullscreen src=662x1440 win=1920x1080@1.0x -> 496x1080 (f=0.750)"
+     —— [NSScreen mainScreen] 落到扩展屏，而 GStreamer 窗口建在内建主屏 → 目标与落位不一致；
+   - 修复：窗口未创建时兜底从 mainScreen 改为 screens[0]（主屏，GStreamer 建窗所在屏）；
+   - C 轮日志："prescale_target: mode=fullscreen src=662x1440 win=1470x956@2.0x -> 878x1912 (f=1.328)" ✓。
+
+3) CPU：预缩放增量成本 ≈ 0（此流尺寸下）：
+   - A（开，496x1080 目标）：avg 100.0%（n=36，min 90.5 / max 104.0）
+   - B（关）：avg 100.7%（n=30，p50 100.1 / max 109.8）
+   - C（开，878x1912 目标）：avg 106.8%（n=30，p50 99.7，min 74.3 / max 184.2，
+     尖峰 159-184 出现在会话建立与拆除阶段）
+   - 口径说明：ps %CPU 为聚合值；三轮中位数均 ≈100%（约 1 核当量），开/关差异 <1 个百分点，
+     无系统性差别；~1 核满载是管线基线（Rosetta x86_64 + sRGB 双转换 + GL 渲染 + vtdec），与 lanczos 无关；
+     4K 级大目标的 lanczos 成本见 22.3 隔离实测（Intel i5 上的外推仍需真机，未实测）。
+
+4) 意外发现：Retina 2x 屏上的渲染密度差异：
+   - B（关）与 A（错目标）：视频只渲染在 212x461pt 区域 = C 轮的恰好 1/2 线性（1/4 面积），底部锚定；
+     A 轮截图为窗口级捕获（screencapture -l 窗口id），半尺寸视频确在视频窗口内部，
+     排除「窗口跑到扩展屏/别的 Space」的解释；B 轮为显示级截图，内容 bbox 与 A 完全一致，
+     且与 C 轮呈严格 1:2 几何关系（底-中锚定），判定为渲染路径的结构性差异而非画面内容差异；
+   - C（开且目标=窗口设备像素）：视频以 845x1845px 铺满 fit 矩形，与窗口像素 1:1，
+     区域 Laplacian 方差 ≈207（B 轮同区域为黑边，不可同框对比）；
+   - 机制未完全定位（疑似 GL view 对小尺寸纹理按 point-size drawable 渲染），标注未验证；
+     三轮均在本机「内建 Retina + AirPlay 扩展屏」双屏环境下测得，未做单屏复现实验；
+     非 Retina(scaleFactor=1) 屏按机制推断不受影响，但未实测 1x 屏；
+   - 实用结论：Retina 内建屏/高分屏建议开启「高质量缩放」。
+
+5) 剩余未验证项（更新）：
+   - Intel i5 Monterey 的持续帧率与发热（②，本机 Rosetta 数据不能线性外推）；
+   - 1x 非 Retina 屏上的渲染行为（推断不受影响，未实测）；
+   - fill 模式 am_full_ok 降级未单独专项测试（C 轮 fullscreen 路径观察到
+     find_video_window r=2 降级 + toggleFullScreen + confirmed，行为符合设计）。
+
+

@@ -62,6 +62,13 @@ static logger_t *logger = NULL;
 static bool first_packet = false;
 static bool sync = false;
 static bool hls_video = false;
+/* v1.4.0 高质量缩放(AM_PRESCALE=1 开启, 默认关):
+   实测(gst-launch -v)管线里的 videoscale 没有下游 caps 时是空操作,
+   真正的放大发生在 sink 内部的 GL_LINEAR 双线性插值(cocoawindow.m),
+   Retina 全屏下 1080p 被双线性放大 ~2x 就是画面发糊的接收端根因。
+   开启后在解码后插入 capsfilter name=prescale, 流启动时按屏幕模式的
+   设备像素动态设置目标尺寸, 让 lanczos 缩放在管线内完成, sink 只做 1:1 贴图。 */
+static bool am_prescale = false;
 #ifdef X_DISPLAY_FIX
 static bool use_x11 = false;
 #endif
@@ -277,6 +284,12 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
 
     logger = render_logger;
     logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
+#ifdef __APPLE__
+    { const char *ps_env = getenv("AM_PRESCALE"); am_prescale = (ps_env && *ps_env == '1'); }
+    if (am_prescale) {
+        logger_log(logger, LOGGER_INFO, "AM_PRESCALE=1: 高质量缩放已开启(lanczos 预缩放至屏幕设备像素)");
+    }
+#endif
     hls_seek_enabled = FALSE;
     hls_playing = FALSE;
     hls_seek_start = -1;
@@ -397,6 +410,12 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                    但能让显示端永远跟着最新帧走, 这才是低延迟的正确做法。 */
                 g_string_append(launch, "queue max-size-buffers=2 max-size-time=100000000 "
                                         "max-size-bytes=4000000 leaky=downstream ! ");
+                if (am_prescale && !jpeg_pipeline) {
+                    /* 预缩放放在色彩转换之前的 NV12/I420 域: 数据量约为 UYVY/RGB 域的一半,
+                       且 4:2:0 色度平面分辨率减半, lanczos 开销最低。
+                       capsfilter 不设 caps 时完全直通, 所以关闭状态下开销为零。 */
+                    g_string_append(launch, "videoscale method=lanczos ! capsfilter name=prescale ! ");
+                }
                 g_string_append(launch, converter);
                 g_string_append(launch, " ! ");
                 g_string_append(launch, "videoscale method=lanczos ! ");
@@ -540,6 +559,9 @@ int macos_fill_screen(void);
 int macos_fit_to_source(int src_w, int src_h);
 int macos_toggle_fullscreen(void);
 int macos_aspect_close(int src_w, int src_h);
+/* v1.4.0: 按当前屏幕模式计算 lanczos 预缩放目标(设备像素, 偶数)。
+   返回 1 = 有目标; 0 = 无需预缩放(fit 模式或已接近 1:1); -1 = 失败。 */
+int macos_prescale_target(int src_w, int src_h, int *out_w, int *out_h);
 /* 拆管线前先把视频窗口收尾(退出全屏 + 摘掉 contentView), 见 macos_window.m 注释 */
 int macos_prepare_for_teardown(void);
 
@@ -1274,6 +1296,37 @@ int video_renderer_choose_codec_and_size (bool video_is_jpeg, bool video_is_h265
         return -1;
     }
     renderer = renderer_used;
+
+#ifdef __APPLE__
+    /* v1.4.0 高质量缩放: 管线进 PAUSED 之前设定(或清空)预缩放目标 caps。
+       每次重新选定 renderer 都必须无条件覆盖: 管线对象跨会话复用,
+       不清空的话上一会话的目标尺寸(如横屏)会错误套用到下一会话(如竖屏)。
+       会话中途源尺寸变化(旋转)不重协商 —— 与窗口调整的既有行为一致,
+       重连后生效。 */
+    if (am_prescale && !video_is_jpeg) {
+        GstElement *cf = gst_bin_get_by_name(GST_BIN(renderer->pipeline), "prescale");
+        if (cf) {
+            GstCaps *pc = NULL;
+            int tw = 0, th = 0;
+            int sw = video_geometry ? video_geometry->width_source : 0;
+            int sh = video_geometry ? video_geometry->height_source : 0;
+            if (sw > 0 && sh > 0 && macos_prescale_target(sw, sh, &tw, &th) == 1 && tw >= 16 && th >= 16) {
+                pc = gst_caps_new_simple("video/x-raw",
+                                         "width", G_TYPE_INT, tw,
+                                         "height", G_TYPE_INT, th, NULL);
+                logger_log(logger, LOGGER_INFO, "*** prescale: source %dx%d -> lanczos target %dx%d", sw, sh, tw, th);
+            } else {
+                logger_log(logger, LOGGER_INFO, "*** prescale: pass-through for this stream (source %dx%d, target %dx%d)",
+                           sw, sh, tw, th);
+            }
+            g_object_set(cf, "caps", pc, NULL);   /* NULL = 直通, videoscale 回到空操作 */
+            if (pc) gst_caps_unref(pc);
+            gst_object_unref(cf);
+        } else {
+            logger_log(logger, LOGGER_WARNING, "*** prescale: capsfilter \"prescale\" not found in pipeline");
+        }
+    }
+#endif
 
     // code moved here from video_renderer_start
     GstState state;
